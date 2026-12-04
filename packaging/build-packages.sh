@@ -20,10 +20,10 @@ Usage:
 Options:
   --target <TRIPLE>   Target triple, optionally with glibc version suffix (repeatable).
                       Examples:
-                        x86_64-unknown-linux-gnu.2.31 (default)
-                        aarch64-unknown-linux-gnu.2.31
-  --all-targets       Build for both x86_64-unknown-linux-gnu.2.31 and
-                      aarch64-unknown-linux-gnu.2.31
+                        x86_64-unknown-linux-gnu.2.17 (default)
+                        aarch64-unknown-linux-gnu.2.17
+  --all-targets       Build for both x86_64-unknown-linux-gnu.2.17 and
+                      aarch64-unknown-linux-gnu.2.17
   --headless          Build headless ams-mpris only (--no-default-features)
   --formats <LIST>    Comma-separated subset of: deb,rpm,tarball (default: deb,rpm,tarball)
   --out-dir <DIR>     Output directory for built packages (default: ./dist)
@@ -47,8 +47,8 @@ while [[ $# -gt 0 ]]; do
             ;;
         --all-targets)
             TARGETS=(
-                "x86_64-unknown-linux-gnu.2.31"
-                "aarch64-unknown-linux-gnu.2.31"
+                "x86_64-unknown-linux-gnu.2.17"
+                "aarch64-unknown-linux-gnu.2.17"
             )
             shift
             ;;
@@ -83,7 +83,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "${#TARGETS[@]}" -eq 0 ]]; then
-    TARGETS=("x86_64-unknown-linux-gnu.2.31")
+    TARGETS=("x86_64-unknown-linux-gnu.2.17")
 fi
 
 want_format() {

@@ -104,7 +104,7 @@ Useful options:
 
 ### Installing `.deb` and `.rpm` Packages
 
-Prebuilt `.deb`, `.rpm`, and `.tar.gz` packages for `x86_64` and `aarch64` are published on GitHub Releases (targeting glibc 2.31+ for broad Linux distro compatibility).
+Prebuilt `.deb`, `.rpm`, and `.tar.gz` packages for `x86_64` and `aarch64` are published on GitHub Releases (targeting glibc 2.17+, verified with `readelf -V`, for broad Linux distro compatibility including CentOS/RHEL 7+, Debian 8+, and Ubuntu 14.04+).
 
 **Debian / Ubuntu (`.deb`):**
 
@@ -139,17 +139,17 @@ rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 
 Ensure `zig` is installed and available on your `PATH`.
 
-Use `packaging/build-packages.sh` to build glibc-2.31-compatible `.deb`, `.rpm`, and `.tar.gz` artifacts into `dist/`:
+Use `packaging/build-packages.sh` to build glibc-2.17-compatible `.deb`, `.rpm`, and `.tar.gz` artifacts into `dist/`:
 
 ```bash
-# Default: x86_64-unknown-linux-gnu.2.31 (.deb, .rpm, .tar.gz)
+# Default: x86_64-unknown-linux-gnu.2.17 (.deb, .rpm, .tar.gz)
 ./packaging/build-packages.sh
 
-# Cross-compile both x86_64 and aarch64 (glibc 2.31+)
+# Cross-compile both x86_64 and aarch64 (glibc 2.17+)
 ./packaging/build-packages.sh --all-targets
 
 # Headless ams-mpris-only packages (no GUI dependencies)
-./packaging/build-packages.sh --headless --target aarch64-unknown-linux-gnu.2.31
+./packaging/build-packages.sh --headless --target aarch64-unknown-linux-gnu.2.17
 
 # Select specific formats
 ./packaging/build-packages.sh --formats deb,rpm --out-dir dist
@@ -157,7 +157,7 @@ Use `packaging/build-packages.sh` to build glibc-2.31-compatible `.deb`, `.rpm`,
 
 #### Cross-Compiling `libdbus-1` for `aarch64`
 
-Because `bluer` links against `libdbus-1`, cross-compiling for `aarch64-unknown-linux-gnu.2.31` requires target `libdbus-1` headers and pkg-config metadata. On Debian/Ubuntu:
+Because `bluer` links against `libdbus-1`, cross-compiling for `aarch64-unknown-linux-gnu.2.17` requires target `libdbus-1` headers and pkg-config metadata. On Debian/Ubuntu:
 
 ```bash
 sudo dpkg --add-architecture arm64
@@ -170,7 +170,7 @@ Then run with `PKG_CONFIG_ALLOW_CROSS=1` (handled automatically by `packaging/bu
 ```bash
 PKG_CONFIG_ALLOW_CROSS=1 \
 PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig \
-  cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31
+  cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.17
 ```
 
 You can also invoke `cargo-deb` and `cargo-generate-rpm` directly after building:

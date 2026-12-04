@@ -26,11 +26,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu.2.31
+          - target: x86_64-unknown-linux-gnu.2.17
             rust_target: x86_64-unknown-linux-gnu
             deb_arch: amd64
             multiarch: x86_64-linux-gnu
-          - target: aarch64-unknown-linux-gnu.2.31
+          - target: aarch64-unknown-linux-gnu.2.17
             rust_target: aarch64-unknown-linux-gnu
             deb_arch: arm64
             multiarch: aarch64-linux-gnu
