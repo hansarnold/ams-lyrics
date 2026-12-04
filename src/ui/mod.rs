@@ -1,5 +1,6 @@
 pub mod fonts;
 pub mod mpris_client;
+pub mod x11_pin;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -35,6 +36,10 @@ pub struct AppleLyricsApp {
     click_through: bool,
     lock_toggle_flag: Arc<AtomicBool>,
     toast: Option<(String, Instant)>,
+
+    // Re-apply AlwaysOnTop/EWMH floating state once window is mapped by Mutter/X11
+    started_at: Instant,
+    pin_applied_stage: u8,
 }
 
 impl AppleLyricsApp {
@@ -78,6 +83,8 @@ impl AppleLyricsApp {
             click_through: false,
             lock_toggle_flag,
             toast: None,
+            started_at: Instant::now(),
+            pin_applied_stage: 0,
         }
     }
 
@@ -148,13 +155,29 @@ impl eframe::App for AppleLyricsApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_frame)
             .as_secs_f32()
             .clamp(0.001, 0.08);
         self.last_frame = now;
+
+        // Mutter (GNOME X11) ignores pre-map AlwaysOnTop hints; re-apply post-map.
+        let elapsed_ms = now.saturating_duration_since(self.started_at).as_millis();
+        if self.pin_applied_stage == 0 && elapsed_ms >= 150 {
+            self.pin_applied_stage = 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+            x11_pin::apply_x11_floating_state(frame, true);
+        } else if self.pin_applied_stage == 1 && elapsed_ms >= 900 {
+            self.pin_applied_stage = 2;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+            x11_pin::apply_x11_floating_state(frame, true);
+        }
 
         if self.lock_toggle_flag.swap(false, Ordering::SeqCst) {
             self.toggle_click_through(ctx);

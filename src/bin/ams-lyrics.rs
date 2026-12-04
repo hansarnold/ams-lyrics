@@ -92,6 +92,7 @@ fn main() -> Result<()> {
             .with_transparent(true)
             .with_decorations(false)
             .with_always_on_top()
+            .with_taskbar(false)
             .with_resizable(true),
         ..Default::default()
     };

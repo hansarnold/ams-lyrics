@@ -57,6 +57,7 @@ dependencies = [
  "dirs",
  "eframe",
  "futures",
+ "raw-window-handle",
  "reqwest",
  "serde",
  "serde_json",
@@ -64,6 +65,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x11rb",
  "zbus",
 ]
 
