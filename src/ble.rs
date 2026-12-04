@@ -8,7 +8,8 @@ use bluer::agent::{Agent, AgentHandle};
 use bluer::gatt::local::{
     Application, Characteristic as LocalCharacteristic, CharacteristicRead, Service as LocalService,
 };
-use bluer::gatt::remote::Characteristic;
+use bluer::gatt::remote::{Characteristic, CharacteristicWriteRequest};
+use bluer::gatt::WriteOp;
 use bluer::{Adapter, Address, Device};
 use uuid::Uuid;
 use futures::StreamExt;
@@ -414,15 +415,20 @@ async fn run_ams_session(
         None => None,
     };
 
-    // 3. Write AMS Entity Update subscriptions for Player and Track attributes.
+    // 3. Write AMS Entity Update subscriptions using Write-With-Response (WriteOp::Request).
+    //    Apple AMS characteristics require ATT Write Request; bluer::write() defaults to Command.
+    let write_req = CharacteristicWriteRequest {
+        op_type: WriteOp::Request,
+        ..Default::default()
+    };
     chars
         .entity_update
-        .write(SUBSCRIBE_PLAYER_CMD)
+        .write_ext(SUBSCRIBE_PLAYER_CMD, &write_req)
         .await
         .context("Failed to subscribe to AMS Player attributes")?;
     chars
         .entity_update
-        .write(SUBSCRIBE_TRACK_CMD)
+        .write_ext(SUBSCRIBE_TRACK_CMD, &write_req)
         .await
         .context("Failed to subscribe to AMS Track attributes")?;
 
@@ -469,7 +475,7 @@ async fn run_ams_session(
                 };
                 if let Some(rc) = &chars.remote_command {
                     info!("Sending AMS Remote Command to iPhone: {:?}", cmd);
-                    if let Err(err) = rc.write(&[cmd as u8]).await {
+                    if let Err(err) = rc.write_ext(&[cmd as u8], &write_req).await {
                         warn!("Failed to send AMS remote command {:?}: {err}", cmd);
                     }
                 } else {
@@ -509,7 +515,11 @@ async fn handle_entity_update(
     if pkt.truncated {
         if let Some(attr_ch) = entity_attr_char {
             let req = [pkt.entity_id, pkt.attribute_id];
-            match attr_ch.write(&req).await {
+            let write_req = CharacteristicWriteRequest {
+                op_type: WriteOp::Request,
+                ..Default::default()
+            };
+            match attr_ch.write_ext(&req, &write_req).await {
                 Ok(()) => match attr_ch.read().await {
                     Ok(full_bytes) => {
                         let full = String::from_utf8_lossy(&full_bytes).into_owned();
