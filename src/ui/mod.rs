@@ -929,7 +929,8 @@ fn paint_apple_glass_backdrop(
     opacity: f32,
     hover_alpha: f32,
 ) {
-    let radius = CornerRadius::same(22);
+    let r = 22.0f32;
+    let radius = CornerRadius::same(r as u8);
     let base_a = (opacity.clamp(0.35, 0.95) * 255.0) as u8;
 
     // Subtle deterministic ambient hue per song (muted Apple Music mood tint).
@@ -948,23 +949,21 @@ fn paint_apple_glass_backdrop(
         Color32::from_rgba_unmultiplied(0, 0, 0, 58),
     );
 
-    // Main translucent frosted panel
+    // Uniform translucent frosted glass base
     painter.rect_filled(rect, radius, base_fill);
 
-    // Soft upper ambient sheen (gives frosted depth)
-    let sheen_rect = Rect::from_min_max(
-        rect.left_top(),
-        Pos2::new(rect.right(), rect.top() + rect.height() * 0.42),
-    );
-    painter.with_clip_rect(rect).rect_filled(
-        sheen_rect,
-        radius,
+    // Seamless full-height vertical frosted glass gradient mesh clipped mathematically to the rounded corners.
+    paint_rounded_vertical_sheen(
+        painter,
+        rect,
+        r,
         Color32::from_rgba_unmultiplied(
-            (130.0 + r_t * 95.0) as u8,
-            (135.0 + g_t * 85.0) as u8,
-            (160.0 + b_t * 85.0) as u8,
-            16,
+            (180.0 + r_t * 55.0) as u8,
+            (185.0 + g_t * 50.0) as u8,
+            (205.0 + b_t * 45.0) as u8,
+            20,
         ),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 18),
     );
 
     // Crisp 1px Apple specular hairline border
@@ -975,6 +974,71 @@ fn paint_apple_glass_backdrop(
         Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha)),
         StrokeKind::Inside,
     );
+}
+
+fn paint_rounded_vertical_sheen(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    top_color: Color32,
+    bottom_color: Color32,
+) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let steps = 28usize;
+    let mut mesh = egui::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+
+    let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
+        ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+    };
+
+    for i in 0..=steps {
+        let t = (i as f32) / (steps as f32);
+        let y = rect.top() + rect.height() * t;
+        let inset = if y < rect.top() + r {
+            let dy = (rect.top() + r) - y;
+            r - (r * r - dy * dy).max(0.0).sqrt()
+        } else if y > rect.bottom() - r {
+            let dy = y - (rect.bottom() - r);
+            r - (r * r - dy * dy).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+
+        // Smooth ease-out curve for gentle top highlight dissolving seamlessly downward.
+        let blend = t * t * (3.0 - 2.0 * t);
+        let col = Color32::from_rgba_unmultiplied(
+            lerp_u8(top_color.r(), bottom_color.r(), blend),
+            lerp_u8(top_color.g(), bottom_color.g(), blend),
+            lerp_u8(top_color.b(), bottom_color.b(), blend),
+            lerp_u8(top_color.a(), bottom_color.a(), blend),
+        );
+
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.left() + inset, y),
+            uv,
+            color: col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.right() - inset, y),
+            uv,
+            color: col,
+        });
+
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 2,
+                base + 1,
+                base + 3,
+                base + 2,
+            ]);
+        }
+    }
+
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn mood_tint_from_seed(seed: &str) -> (f32, f32, f32) {
