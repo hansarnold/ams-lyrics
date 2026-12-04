@@ -1,0 +1,13 @@
+[Unit]
+Description=iPhone Apple Media Service (BLE AMS) to MPRIS2 Bridge
+After=bluetooth.target graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ams-mpris
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
