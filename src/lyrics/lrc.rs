@@ -227,7 +227,10 @@ fn extract_leading_timestamps(mut input: &str) -> (Vec<i64>, &str) {
 fn parse_mm_ss_ms(token: &str) -> Option<i64> {
     let (min_str, sec_part) = token.trim().split_once(':')?;
     let mins: i64 = min_str.parse().ok()?;
-    let (secs, millis) = if let Some((s, frac)) = sec_part.split_once('.').or_else(|| sec_part.split_once(':')) {
+    let (secs, millis) = if let Some((s, frac)) = sec_part
+        .split_once('.')
+        .or_else(|| sec_part.split_once(':'))
+    {
         let secs: i64 = s.parse().ok()?;
         let frac_digits = frac.trim();
         let ms = match frac_digits.len() {

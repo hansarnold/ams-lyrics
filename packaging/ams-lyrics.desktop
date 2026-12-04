@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=AMS Lyrics
+GenericName=Floating Lyrics Overlay
+Comment=Apple Music-style floating scrolling lyrics overlay for iPhone BLE AMS / MPRIS2
+Exec=ams-lyrics
+Icon=multimedia-player
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+Keywords=lyrics;apple music;iphone;mpris;bluetooth;ams;
+StartupNotify=false
+StartupWMClass=ams-lyrics
+Actions=Compact;Bare;ToggleLock;
+
+[Desktop Action Compact]
+Name=Launch Compact Bar Mode
+Exec=ams-lyrics --compact
+
+[Desktop Action Bare]
+Name=Launch Bare Floating Text Mode
+Exec=ams-lyrics --bare
+
+[Desktop Action ToggleLock]
+Name=Toggle Click-Through Lock
+Exec=ams-lyrics --toggle-lock

@@ -1,0 +1,15 @@
+[Unit]
+Description=Apple Music-Style Floating Lyrics Overlay (AMS Lyrics)
+PartOf=graphical-session.target
+After=graphical-session.target ams-mpris.service
+Wants=ams-mpris.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ams-lyrics
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

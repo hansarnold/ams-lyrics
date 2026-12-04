@@ -11,11 +11,11 @@ use bluer::gatt::local::{
 use bluer::gatt::remote::{Characteristic, CharacteristicWriteRequest};
 use bluer::gatt::WriteOp;
 use bluer::{Adapter, Address, Device};
-use uuid::Uuid;
 use futures::StreamExt;
 use tokio::sync::{mpsc, RwLock};
 use tokio::time::{interval, sleep};
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::ams::{
     parse_entity_update, parse_supported_commands, RemoteCommand, AMS_ENTITY_ATTRIBUTE_UUID,
@@ -37,6 +37,17 @@ struct AmsCharacteristics {
     entity_update: Characteristic,
     entity_attribute: Option<Characteristic>,
     remote_command: Option<Characteristic>,
+}
+
+struct AmsSessionContext<'a> {
+    device: &'a Device,
+    dev_name: &'a str,
+    chars: AmsCharacteristics,
+    auto_pair: bool,
+    state: Arc<RwLock<MediaState>>,
+    state_tx: &'a mpsc::UnboundedSender<StateChange>,
+    cmd_rx: &'a mut mpsc::UnboundedReceiver<RemoteCommand>,
+    shutdown_rx: &'a mut tokio::sync::watch::Receiver<bool>,
 }
 
 pub async fn run_ble_loop(
@@ -211,16 +222,16 @@ pub async fn run_ble_loop(
                     st.connected_device = Some(dev_name.clone());
                 }
 
-                if let Err(err) = run_ams_session(
-                    &device,
-                    &dev_name,
+                if let Err(err) = run_ams_session(AmsSessionContext {
+                    device: &device,
+                    dev_name: &dev_name,
                     chars,
-                    cfg.auto_pair,
-                    Arc::clone(&state),
-                    &state_tx,
-                    &mut cmd_rx,
-                    &mut shutdown_rx,
-                )
+                    auto_pair: cfg.auto_pair,
+                    state: Arc::clone(&state),
+                    state_tx: &state_tx,
+                    cmd_rx: &mut cmd_rx,
+                    shutdown_rx: &mut shutdown_rx,
+                })
                 .await
                 {
                     warn!("AMS session on '{}' ended with error: {err:#}", dev_name);
@@ -337,16 +348,17 @@ async fn discover_ams_characteristics(device: &Device) -> Result<Option<AmsChara
     Ok(None)
 }
 
-async fn run_ams_session(
-    device: &Device,
-    dev_name: &str,
-    chars: AmsCharacteristics,
-    auto_pair: bool,
-    state: Arc<RwLock<MediaState>>,
-    state_tx: &mpsc::UnboundedSender<StateChange>,
-    cmd_rx: &mut mpsc::UnboundedReceiver<RemoteCommand>,
-    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
+async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<()> {
+    let AmsSessionContext {
+        device,
+        dev_name,
+        chars,
+        auto_pair,
+        state,
+        state_tx,
+        cmd_rx,
+        shutdown_rx,
+    } = ctx;
     // 1. Enable GATT notifications on Entity Update (triggers encryption/bonding if needed).
     //    Wait briefly if the device is not yet paired to avoid racing iOS-initiated SMP bonding.
     if !device.is_paired().await.unwrap_or(false) {
@@ -553,7 +565,11 @@ async fn handle_entity_update(
             Some(format!(
                 "[{}] {} - {} ({}) | {}",
                 st.playback_status.as_str(),
-                if st.artist.is_empty() { "?" } else { &st.artist },
+                if st.artist.is_empty() {
+                    "?"
+                } else {
+                    &st.artist
+                },
                 if st.title.is_empty() { "?" } else { &st.title },
                 st.player_name,
                 st.format_position()

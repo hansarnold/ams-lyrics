@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      include_headless:
+        description: "Also build headless ams-mpris-only packages"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu.2.31
+            rust_target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            multiarch: x86_64-linux-gnu
+          - target: aarch64-unknown-linux-gnu.2.31
+            rust_target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            multiarch: aarch64-linux-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install libdbus-1-dev (native + multiarch arm64)
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.deb_arch }}" == "arm64" ]]; then
+            # Pin default Ubuntu 24.04 DEB822 sources to amd64 and add Ubuntu Ports for arm64
+            if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+              if ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
+                sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+              fi
+            fi
+            cat <<'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+            sudo dpkg --add-architecture arm64
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libdbus-1-dev:arm64
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev
+          fi
+
+      - name: Install Rust toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install packaging tools (cargo-zigbuild, cargo-deb, cargo-generate-rpm)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild,cargo-deb,cargo-generate-rpm
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.rust_target }}
+
+      - name: Build full packages (.deb, .rpm, .tar.gz)
+        env:
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/${{ matrix.multiarch }}/pkgconfig:/usr/share/pkgconfig
+        run: |
+          chmod +x packaging/build-packages.sh
+          ./packaging/build-packages.sh \
+            --target "${{ matrix.target }}" \
+            --formats deb,rpm,tarball \
+            --out-dir "dist/${{ matrix.rust_target }}"
+
+      - name: Build headless packages (optional)
+        if: ${{ inputs.include_headless == true }}
+        env:
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/${{ matrix.multiarch }}/pkgconfig:/usr/share/pkgconfig
+        run: |
+          ./packaging/build-packages.sh \
+            --headless \
+            --target "${{ matrix.target }}" \
+            --formats deb,rpm,tarball \
+            --out-dir "dist/${{ matrix.rust_target }}"
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.rust_target }}
+          path: |
+            dist/${{ matrix.rust_target }}/*.deb
+            dist/${{ matrix.rust_target }}/*.rpm
+            dist/${{ matrix.rust_target }}/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: packages-*
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum *.deb *.rpm *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined bundle (workflow_dispatch)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

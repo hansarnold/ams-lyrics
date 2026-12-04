@@ -65,5 +65,7 @@ pub fn apply_x11_floating_state(frame: &eframe::Frame, always_on_top: bool) {
     send_state(action_above, above, sticky);
     send_state(1, skip_taskbar, skip_pager);
     let _ = conn.flush();
-    debug!("Applied X11 EWMH floating state (always_on_top={always_on_top}) to window 0x{window_id:x}");
+    debug!(
+        "Applied X11 EWMH floating state (always_on_top={always_on_top}) to window 0x{window_id:x}"
+    );
 }

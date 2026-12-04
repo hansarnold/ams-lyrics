@@ -20,11 +20,13 @@ pub fn configure_fonts(ctx: &egui::Context) {
         "Noto Sans:weight=regular",
         "sans-serif:weight=regular",
     ])
-    .or_else(|| first_existing(&[
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]));
+    .or_else(|| {
+        first_existing(&[
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ])
+    });
 
     let bold_latin = find_font(&[
         "SF Pro Display:weight=bold",
@@ -33,11 +35,13 @@ pub fn configure_fonts(ctx: &egui::Context) {
         "Noto Sans:weight=bold",
         "sans-serif:weight=bold",
     ])
-    .or_else(|| first_existing(&[
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]));
+    .or_else(|| {
+        first_existing(&[
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ])
+    });
 
     let cjk_regular = first_existing(&[
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -58,9 +62,10 @@ pub fn configure_fonts(ctx: &egui::Context) {
     if let Some(path) = regular_latin {
         if let Ok(bytes) = fs::read(&path) {
             debug!("Loaded regular font: {}", path.display());
-            fonts
-                .font_data
-                .insert("sys_regular".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "sys_regular".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
             regular_chain.push("sys_regular".to_owned());
         }
     }

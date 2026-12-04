@@ -3,6 +3,7 @@ pub mod lrc;
 pub mod lrclib;
 pub mod netease;
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,12 @@ pub struct LyricsFetcher {
     client: reqwest::Client,
 }
 
+impl Default for LyricsFetcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LyricsFetcher {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
@@ -67,7 +74,7 @@ impl LyricsFetcher {
     pub async fn fetch(
         &self,
         query: &TrackQuery,
-        cache: &LyricsCache,
+        cache: &Mutex<LyricsCache>,
         force_refresh: bool,
     ) -> Option<ResolvedLyrics> {
         if !query.is_valid() {
@@ -75,7 +82,8 @@ impl LyricsFetcher {
         }
 
         if !force_refresh {
-            if let Some(doc) = cache.get_lyrics(query) {
+            let cached = cache.lock().ok().and_then(|c| c.get_lyrics(query));
+            if let Some(doc) = cached {
                 debug!("Lyrics cache hit for '{} - {}'", query.artist, query.title);
                 return Some(compile_document(doc));
             }
@@ -90,7 +98,9 @@ impl LyricsFetcher {
                 best_doc = Some(doc);
                 if is_complete {
                     if let Some(d) = &best_doc {
-                        cache.save_lyrics(query, d);
+                        if let Ok(c) = cache.lock() {
+                            c.save_lyrics(query, d);
+                        }
                     }
                     return best_doc.map(compile_document);
                 }
@@ -102,7 +112,9 @@ impl LyricsFetcher {
         // 2. Fallback provider: NetEase Cloud Music (fills in CJK / missing synced lyrics).
         match netease::fetch_from_netease(&self.client, query).await {
             Ok(Some(doc)) => {
-                cache.save_lyrics(query, &doc);
+                if let Ok(c) = cache.lock() {
+                    c.save_lyrics(query, &doc);
+                }
                 return Some(compile_document(doc));
             }
             Ok(None) => {}
@@ -111,7 +123,9 @@ impl LyricsFetcher {
 
         // If LRCLIB only had plain lyrics, cache & return that.
         if let Some(doc) = best_doc {
-            cache.save_lyrics(query, &doc);
+            if let Ok(c) = cache.lock() {
+                c.save_lyrics(query, &doc);
+            }
             return Some(compile_document(doc));
         }
 
@@ -188,5 +202,60 @@ mod tests {
             "Bohemian Rhapsody"
         );
         assert_eq!(clean_title("Time (Pink Floyd)"), "Time (Pink Floyd)");
+    }
+
+    #[test]
+    fn test_track_key_determinism_and_normalization() {
+        let q1 = TrackQuery {
+            title: "Instant Crush".to_string(),
+            artist: "Daft Punk".to_string(),
+            album: "Random Access Memories".to_string(),
+            duration_secs: 337.0,
+        };
+        let q2 = TrackQuery {
+            title: "  INSTANT CRUSH  ".to_string(),
+            artist: " daft punk ".to_string(),
+            album: "Different Album".to_string(),
+            duration_secs: 120.0,
+        };
+        let k1 = LyricsCache::track_key(&q1);
+        let k2 = LyricsCache::track_key(&q2);
+
+        // Repeated calls and normalized casing/whitespace must yield the exact same key.
+        assert_eq!(k1, LyricsCache::track_key(&q1));
+        assert_eq!(k1, k2);
+        // Must be a 16-char lowercase hex string (64-bit FNV-1a).
+        assert_eq!(k1.len(), 16);
+        assert!(k1
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+    }
+
+    #[test]
+    fn test_track_key_distinguishes_tracks_and_handles_unicode() {
+        let a = TrackQuery {
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: String::new(),
+            duration_secs: 269.0,
+        };
+        let b = TrackQuery {
+            title: "七里香".to_string(),
+            artist: "周杰伦".to_string(),
+            album: String::new(),
+            duration_secs: 299.0,
+        };
+        let ka = LyricsCache::track_key(&a);
+        let kb = LyricsCache::track_key(&b);
+
+        assert_ne!(ka, kb);
+        assert_eq!(ka.len(), 16);
+        assert!(ka.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(ka, LyricsCache::track_key(&a));
+    }
+
+    #[test]
+    fn test_lyrics_fetcher_default() {
+        let _fetcher = LyricsFetcher::default();
     }
 }

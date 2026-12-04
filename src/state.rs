@@ -273,7 +273,12 @@ mod tests {
     fn test_interpolation_and_pause_freeze() {
         let t0 = Instant::now();
         let mut st = MediaState::default();
-        st.apply_attribute_at(EntityId::Track as u8, TrackAttribute::Duration as u8, "200.0", t0);
+        st.apply_attribute_at(
+            EntityId::Track as u8,
+            TrackAttribute::Duration as u8,
+            "200.0",
+            t0,
+        );
         let ch = st.apply_attribute_at(
             EntityId::Player as u8,
             PlayerAttribute::PlaybackInfo as u8,
@@ -303,7 +308,12 @@ mod tests {
     fn test_seek_detection() {
         let t0 = Instant::now();
         let mut st = MediaState::default();
-        st.apply_attribute_at(EntityId::Track as u8, TrackAttribute::Duration as u8, "200.0", t0);
+        st.apply_attribute_at(
+            EntityId::Track as u8,
+            TrackAttribute::Duration as u8,
+            "200.0",
+            t0,
+        );
         st.apply_attribute_at(
             EntityId::Player as u8,
             PlayerAttribute::PlaybackInfo as u8,

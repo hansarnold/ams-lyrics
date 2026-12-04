@@ -61,10 +61,7 @@ pub async fn fetch_from_netease(
         .json()
         .await?;
 
-    let songs = search_resp
-        .result
-        .and_then(|r| r.songs)
-        .unwrap_or_default();
+    let songs = search_resp.result.and_then(|r| r.songs).unwrap_or_default();
 
     let best = songs
         .into_iter()
@@ -86,9 +83,10 @@ pub async fn fetch_from_netease(
             }
             let q_artist = query.artist.to_lowercase();
             if !q_artist.is_empty()
-                && s.artists
-                    .iter()
-                    .any(|a| a.name.to_lowercase().contains(&q_artist) || q_artist.contains(&a.name.to_lowercase()))
+                && s.artists.iter().any(|a| {
+                    a.name.to_lowercase().contains(&q_artist)
+                        || q_artist.contains(&a.name.to_lowercase())
+                })
             {
                 score += 35;
             }
@@ -129,7 +127,10 @@ pub async fn fetch_from_netease(
         return Ok(None);
     }
 
-    debug!("NetEase fallback hit for '{} - {}' (id={})", query.artist, query.title, song.id);
+    debug!(
+        "NetEase fallback hit for '{} - {}' (id={})",
+        query.artist, query.title, song.id
+    );
     Ok(Some(LyricsDocument {
         source: "NetEase".to_string(),
         synced_lrc: synced,

@@ -3,7 +3,10 @@ name = "ams-mpris"
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
+authors = ["hansarnold"]
 repository = "https://github.com/hansarnold/ams-lyrics"
+homepage = "https://github.com/hansarnold/ams-lyrics"
+readme = "README.md"
 description = "Bridge iPhone Apple Music (BLE Apple Media Service) to Linux MPRIS2 with an Apple Music-style floating lyrics overlay"
 
 [[bin]]
@@ -13,21 +16,101 @@ path = "src/bin/ams-mpris.rs"
 [[bin]]
 name = "ams-lyrics"
 path = "src/bin/ams-lyrics.rs"
+required-features = ["ui"]
+
+[features]
+default = ["ui"]
+ui = [
+    "dep:dirs",
+    "dep:eframe",
+    "dep:raw-window-handle",
+    "dep:reqwest",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:x11rb",
+]
 
 [dependencies]
 anyhow = "1"
 bluer = { version = "0.17", features = ["bluetoothd"] }
 clap = { version = "4", features = ["derive"] }
-dirs = "6"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+dirs = { version = "6", optional = true }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
 futures = "0.3"
-raw-window-handle = "0.6"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+raw-window-handle = { version = "0.6", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = "1"
-x11rb = "0.13"
+x11rb = { version = "0.13", optional = true }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[package.metadata.deb]
+maintainer = "hansarnold <hansarnold@users.noreply.github.com>"
+copyright = "2026, hansarnold"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+Bridge iPhone Apple Music to Linux MPRIS2 over Bluetooth Low Energy (Apple Media Service) \
+with an Apple Music-style floating scrolling lyrics overlay. \
+Includes the ams-mpris BLE-to-MPRIS2 daemon, systemd user service, and ams-lyrics GUI overlay."""
+depends = "libdbus-1-3, bluez"
+recommends = "libgl1, libx11-6 | libwayland-client0"
+section = "sound"
+priority = "optional"
+assets = [
+    ["target/release/ams-mpris", "usr/bin/ams-mpris", "755"],
+    ["target/release/ams-lyrics", "usr/bin/ams-lyrics", "755"],
+    ["systemd/ams-mpris.service", "usr/lib/systemd/user/ams-mpris.service", "644"],
+    ["packaging/ams-lyrics.desktop", "usr/share/applications/ams-lyrics.desktop", "644"],
+    ["LICENSE", "usr/share/doc/ams-mpris/LICENSE", "644"],
+    ["README.md", "usr/share/doc/ams-mpris/README.md", "644"],
+]
+
+[package.metadata.deb.variants.headless]
+name = "ams-mpris-headless"
+default-features = false
+depends = "libdbus-1-3, bluez"
+recommends = ""
+conflicts = "ams-mpris"
+provides = "ams-mpris"
+extended-description = """\
+Headless BLE Apple Media Service (AMS) to Linux MPRIS2 bridge daemon \
+(ams-mpris binary and systemd user service without GUI lyrics overlay)."""
+assets = [
+    ["target/release/ams-mpris", "usr/bin/ams-mpris", "755"],
+    ["systemd/ams-mpris.service", "usr/lib/systemd/user/ams-mpris.service", "644"],
+    ["LICENSE", "usr/share/doc/ams-mpris-headless/LICENSE", "644"],
+    ["README.md", "usr/share/doc/ams-mpris-headless/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+auto-req = "no"
+assets = [
+    { source = "target/release/ams-mpris", dest = "/usr/bin/ams-mpris", mode = "755" },
+    { source = "target/release/ams-lyrics", dest = "/usr/bin/ams-lyrics", mode = "755" },
+    { source = "systemd/ams-mpris.service", dest = "/usr/lib/systemd/user/ams-mpris.service", mode = "644" },
+    { source = "packaging/ams-lyrics.desktop", dest = "/usr/share/applications/ams-lyrics.desktop", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/ams-mpris/LICENSE", mode = "644", doc = true },
+    { source = "README.md", dest = "/usr/share/doc/ams-mpris/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+dbus-libs = "*"
+bluez = "*"
+
+[package.metadata.generate-rpm.variants.headless]
+name = "ams-mpris-headless"
+summary = "Headless BLE Apple Media Service (AMS) to Linux MPRIS2 bridge daemon"
+assets = [
+    { source = "target/release/ams-mpris", dest = "/usr/bin/ams-mpris", mode = "755" },
+    { source = "systemd/ams-mpris.service", dest = "/usr/lib/systemd/user/ams-mpris.service", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/ams-mpris-headless/LICENSE", mode = "644", doc = true },
+    { source = "README.md", dest = "/usr/share/doc/ams-mpris-headless/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.variants.headless.requires]
+dbus-libs = "*"
+bluez = "*"

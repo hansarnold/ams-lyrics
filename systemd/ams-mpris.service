@@ -4,7 +4,7 @@ After=bluetooth.target graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/ams-mpris
+ExecStart=/usr/bin/ams-mpris --auto-pair
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info

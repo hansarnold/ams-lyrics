@@ -4,6 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
+use ams_mpris::lyrics::cache::LyricsCache;
 use ams_mpris::ui::mpris_client::{spawn_backend, PlaybackSnapshot};
 use ams_mpris::ui::AppleLyricsApp;
 use anyhow::Result;
@@ -46,8 +47,9 @@ fn pid_file_path() -> PathBuf {
 
 fn send_toggle_lock_signal() -> Result<()> {
     let path = pid_file_path();
-    let pid_str = fs::read_to_string(&path)
-        .map_err(|_| anyhow::anyhow!("No running ams-lyrics instance found ({})", path.display()))?;
+    let pid_str = fs::read_to_string(&path).map_err(|_| {
+        anyhow::anyhow!("No running ams-lyrics instance found ({})", path.display())
+    })?;
     let pid = pid_str.trim();
     let status = Command::new("kill").args(["-USR1", pid]).status()?;
     if status.success() {
@@ -78,22 +80,30 @@ fn main() -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let lock_toggle_flag = Arc::new(AtomicBool::new(false));
 
-    let initial_size = if cli.compact {
-        [640.0, 148.0]
+    let startup_prefs = LyricsCache::open().load_prefs();
+    let effective_compact = cli.compact || startup_prefs.compact_mode;
+    let initial_size = if effective_compact {
+        startup_prefs.bar_size
     } else {
-        [460.0, 560.0]
+        startup_prefs.card_size
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Apple Music Lyrics")
+        .with_inner_size(initial_size)
+        .with_min_inner_size([280.0, 96.0])
+        .with_transparent(true)
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(true);
+
+    if let Some(pos) = startup_prefs.window_pos {
+        viewport = viewport.with_position(pos);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Apple Music Lyrics")
-            .with_inner_size(initial_size)
-            .with_min_inner_size([280.0, 96.0])
-            .with_transparent(true)
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(true),
+        viewport,
         ..Default::default()
     };
 
@@ -124,9 +134,9 @@ fn main() -> Result<()> {
                     .build()
                     .unwrap();
                 rt.block_on(async move {
-                    if let Ok(mut sig) =
-                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
-                    {
+                    if let Ok(mut sig) = tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::user_defined1(),
+                    ) {
                         while sig.recv().await.is_some() {
                             flag_sig.store(true, Ordering::SeqCst);
                             repaint_sig();

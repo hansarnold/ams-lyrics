@@ -21,33 +21,46 @@ It consists of two decoupled binaries:
 - **Smooth spring-damped scrolling**: 60 FPS critically-damped scrolling with Apple Music's golden-ratio reading anchor, focus swell on the active line, top/bottom edge fade, and breathing dots (`• • •`) during intros and long instrumental breaks.
 - **Enhanced word-by-word & bilingual support**: Parses standard LRC, multi-timestamp LRC, Enhanced word-synced `<mm:ss.xx>` LRC, and dual-language translations.
 - **LRCLIB primary + NetEase fallback + local cache**: Exact `/api/get` lookup with duration-scored `/api/search` fallback; cached under `~/.cache/ams-lyrics/`.
-- **Per-song timing offset**: Adjust `±0.2s` on the fly and automatically persist offsets per track.
+- **Per-song timing offset & remembered geometry**: Adjust `±0.2s` on the fly with per-track persistence, and keep window position and custom sizes across restarts.
 - **Zero-clutter hover HUD & click-through lock**: Controls fade in only on hover; lock click-through mode and unlock anytime via `ams-lyrics --toggle-lock`.
 
 ## Quick Start
 
-### 1. Build Both Binaries
+### Prerequisites (Linux)
+
+- BlueZ (`bluez`) running on the system Bluetooth adapter
+- Build-time D-Bus development files: `libdbus-1-dev` and `pkg-config` on Debian/Ubuntu (or `dbus-devel` and `pkgconf-pkg-config` on Fedora/RHEL)
+
+### 1. Build from Source (Full vs. Headless)
+
+GUI dependencies (`eframe`, `x11rb`, `reqwest`, `serde`, `dirs`, etc.) are isolated behind the default `ui` Cargo feature.
+
+**Full build** (both `ams-mpris` daemon and `ams-lyrics` overlay):
 
 ```bash
 cargo build --release
 ```
 
-This builds `target/release/ams-mpris` and `target/release/ams-lyrics`.
+**Headless daemon-only build** (`ams-mpris` only — skips all GUI/HTTP/X11/Wayland dependencies, ideal for servers, SBCs, or custom MPRIS clients):
+
+```bash
+cargo build --release --no-default-features --bin ams-mpris
+```
 
 ### 2. Start the BLE AMS Daemon & Pair iPhone
 
 ```bash
-./target/release/ams-mpris
+./target/release/ams-mpris --auto-pair
 ```
 
 On your iPhone:
 1. Open **Settings → Bluetooth**.
-2. Under **Other Devices**, tap **`Linux Lyrics`** and confirm pairing (use `--auto-pair` if your desktop has no pairing popup).
+2. Under **Other Devices**, tap **`Linux Lyrics`** and confirm pairing (`--auto-pair` registers an auto-confirming BlueZ agent if your desktop has no pairing dialog).
 3. Play any song in **Apple Music**.
 
-### 3. Launch the Apple Music-Style Floating Lyrics Overlay
+### 3. Launch the Floating Lyrics Overlay
 
-In a second terminal (or after enabling the systemd user service below):
+In a second terminal (or from your desktop application menu after installing):
 
 ```bash
 ./target/release/ams-lyrics
@@ -71,16 +84,124 @@ Optional startup flags:
 | `L` | Lock click-through mode (unlock via `ams-lyrics --toggle-lock`) |
 | `Esc` | Close overlay |
 
-*(Tip: Bind `ams-lyrics --toggle-lock` to a GNOME custom keyboard shortcut like `Super+Alt+L` to lock/unlock click-through anytime.)*
+*(Tip: Bind `ams-lyrics --toggle-lock` to a GNOME/KDE custom keyboard shortcut such as `Super+Alt+L` to lock or unlock click-through anytime.)*
 
-## Autostart `ams-mpris` with systemd (Optional)
+## Installation & Packaging
+
+### Local User Install (`packaging/install.sh`)
+
+To build and install binaries into `~/.local/bin`, install the user `systemd` service (with `--auto-pair` enabled), and register the desktop entry in `~/.local/share/applications/ams-lyrics.desktop`:
 
 ```bash
-mkdir -p ~/.local/bin ~/.config/systemd/user
-cp target/release/ams-mpris target/release/ams-lyrics ~/.local/bin/
-cp systemd/ams-mpris.service ~/.config/systemd/user/
+./packaging/install.sh
+```
+
+Useful options:
+- `./packaging/install.sh --headless` — install only `ams-mpris` and its user service
+- `./packaging/install.sh --no-build` — install already-built binaries from `target/release/`
+- `./packaging/install.sh --no-enable` — install unit files without starting `ams-mpris.service`
+- `./packaging/install.sh --uninstall` — disable services and remove all installed user files
+
+### Installing `.deb` and `.rpm` Packages
+
+Prebuilt `.deb`, `.rpm`, and `.tar.gz` packages for `x86_64` and `aarch64` are published on GitHub Releases (targeting glibc 2.31+ for broad Linux distro compatibility).
+
+**Debian / Ubuntu (`.deb`):**
+
+```bash
+sudo apt install ./ams-mpris_<version>_amd64.deb
+# or for ARM64:
+sudo apt install ./ams-mpris_<version>_arm64.deb
+```
+
+**Fedora / RHEL / openSUSE (`.rpm`):**
+
+```bash
+sudo dnf install ./ams-mpris-<version>-1.x86_64.rpm
+# or for ARM64:
+sudo dnf install ./ams-mpris-<version>-1.aarch64.rpm
+```
+
+System packages install:
+- `/usr/bin/ams-mpris` and `/usr/bin/ams-lyrics`
+- `/usr/lib/systemd/user/ams-mpris.service`
+- `/usr/share/applications/ams-lyrics.desktop`
+- Documentation and license under `/usr/share/doc/` and `/usr/share/licenses/`
+
+### Building `.deb`, `.rpm`, and Multi-Platform Packages with `cargo-zigbuild`
+
+Install the packaging tools once:
+
+```bash
+cargo install cargo-zigbuild cargo-deb cargo-generate-rpm
+rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+```
+
+Ensure `zig` is installed and available on your `PATH`.
+
+Use `packaging/build-packages.sh` to build glibc-2.31-compatible `.deb`, `.rpm`, and `.tar.gz` artifacts into `dist/`:
+
+```bash
+# Default: x86_64-unknown-linux-gnu.2.31 (.deb, .rpm, .tar.gz)
+./packaging/build-packages.sh
+
+# Cross-compile both x86_64 and aarch64 (glibc 2.31+)
+./packaging/build-packages.sh --all-targets
+
+# Headless ams-mpris-only packages (no GUI dependencies)
+./packaging/build-packages.sh --headless --target aarch64-unknown-linux-gnu.2.31
+
+# Select specific formats
+./packaging/build-packages.sh --formats deb,rpm --out-dir dist
+```
+
+#### Cross-Compiling `libdbus-1` for `aarch64`
+
+Because `bluer` links against `libdbus-1`, cross-compiling for `aarch64-unknown-linux-gnu.2.31` requires target `libdbus-1` headers and pkg-config metadata. On Debian/Ubuntu:
+
+```bash
+sudo dpkg --add-architecture arm64
+sudo apt-get update
+sudo apt-get install -y libdbus-1-dev:arm64
+```
+
+Then run with `PKG_CONFIG_ALLOW_CROSS=1` (handled automatically by `packaging/build-packages.sh`, or manually when invoking `cargo zigbuild`):
+
+```bash
+PKG_CONFIG_ALLOW_CROSS=1 \
+PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig \
+  cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31
+```
+
+You can also invoke `cargo-deb` and `cargo-generate-rpm` directly after building:
+
+```bash
+cargo deb --no-build --no-strip --target aarch64-unknown-linux-gnu
+cargo generate-rpm --target aarch64-unknown-linux-gnu --arch aarch64 --auto-req no
+```
+
+Pass `--variant headless` to either command when packaging a `--no-default-features --bin ams-mpris` build.
+
+## Autostart with `systemd --user`
+
+After installing via `.deb`/`.rpm` (which provides `/usr/lib/systemd/user/ams-mpris.service`) or via `./packaging/install.sh` (which installs `~/.config/systemd/user/ams-mpris.service` pointing to `%h/.local/bin/ams-mpris`):
+
+```bash
 systemctl --user daemon-reload
 systemctl --user enable --now ams-mpris.service
+```
+
+Check daemon status and logs:
+
+```bash
+systemctl --user status ams-mpris.service
+journalctl --user -u ams-mpris.service -f
+```
+
+An optional `systemd/ams-lyrics.service` unit is also provided if you want the floating overlay to start automatically with your graphical session:
+
+```bash
+systemctl --user enable --now ams-lyrics.service
 ```
 
 ## CLI Options (`ams-mpris`)
@@ -93,3 +214,7 @@ systemctl --user enable --now ams-mpris.service
 --no-advertise      Disable BLE peripheral advertising (attach to already-connected devices only)
 --no-mpris          Disable MPRIS2 D-Bus server (terminal monitor mode only)
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).
