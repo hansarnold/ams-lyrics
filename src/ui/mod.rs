@@ -115,38 +115,53 @@ impl AppleLyricsApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
-                let _ = self.cmd_tx.send(UiCommand::PlayPause);
-            }
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                let _ = self.cmd_tx.send(UiCommand::AdjustOffsetMs(-200));
-            }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                let _ = self.cmd_tx.send(UiCommand::AdjustOffsetMs(200));
-            }
-            if i.key_pressed(egui::Key::G) {
-                self.prefs.glass_mode = !self.prefs.glass_mode;
-                self.save_prefs();
-            }
-            if i.key_pressed(egui::Key::C) {
-                self.toggle_compact(ctx);
-            }
-            if i.key_pressed(egui::Key::L) {
-                self.toggle_click_through(ctx);
-            }
-            if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
-                self.prefs.font_scale = (self.prefs.font_scale + 0.08).clamp(0.75, 1.5);
-                self.save_prefs();
-            }
-            if i.key_pressed(egui::Key::Minus) {
-                self.prefs.font_scale = (self.prefs.font_scale - 0.08).clamp(0.75, 1.5);
-                self.save_prefs();
-            }
-            if i.key_pressed(egui::Key::Escape) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
+        // Read all key states first and drop ctx's internal read lock before calling
+        // any `ctx.send_viewport_cmd(...)` (which takes a write lock and would deadlock).
+        let (play_pause, off_neg, off_pos, toggle_glass, toggle_compact, toggle_lock, font_up, font_down, close) =
+            ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::G),
+                    i.key_pressed(egui::Key::C),
+                    i.key_pressed(egui::Key::L),
+                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                    i.key_pressed(egui::Key::Minus),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+
+        if play_pause {
+            let _ = self.cmd_tx.send(UiCommand::PlayPause);
+        }
+        if off_neg {
+            let _ = self.cmd_tx.send(UiCommand::AdjustOffsetMs(-200));
+        }
+        if off_pos {
+            let _ = self.cmd_tx.send(UiCommand::AdjustOffsetMs(200));
+        }
+        if toggle_glass {
+            self.prefs.glass_mode = !self.prefs.glass_mode;
+            self.save_prefs();
+        }
+        if toggle_compact {
+            self.toggle_compact(ctx);
+        }
+        if toggle_lock {
+            self.toggle_click_through(ctx);
+        }
+        if font_up {
+            self.prefs.font_scale = (self.prefs.font_scale + 0.08).clamp(0.75, 1.5);
+            self.save_prefs();
+        }
+        if font_down {
+            self.prefs.font_scale = (self.prefs.font_scale - 0.08).clamp(0.75, 1.5);
+            self.save_prefs();
+        }
+        if close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
