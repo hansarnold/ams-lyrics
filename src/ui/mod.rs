@@ -553,7 +553,7 @@ impl AppleLyricsApp {
                     max_width,
                     line,
                     effective_ms,
-                    FontId::new(font_size, family),
+                    FontId::new(font_size, family.clone()),
                     edge_fade,
                 );
             } else {
@@ -561,7 +561,7 @@ impl AppleLyricsApp {
                     &clipped,
                     pos,
                     &line.text,
-                    FontId::new(font_size, family),
+                    FontId::new(font_size, family.clone()),
                     Color32::from_rgba_unmultiplied(255, 255, 255, (final_alpha * 255.0) as u8),
                     max_width,
                     !self.prefs.glass_mode || focus > 0.5,
@@ -571,7 +571,7 @@ impl AppleLyricsApp {
             if let Some(tr) = &line.translation {
                 let primary_galley = clipped.layout(
                     line.text.clone(),
-                    FontId::new(font_size, FontFamily::Proportional),
+                    FontId::new(font_size, family.clone()),
                     Color32::WHITE,
                     max_width,
                 );
@@ -705,28 +705,55 @@ impl AppleLyricsApp {
             }
         };
 
-        let y1 = if secondary.is_empty() {
-            rect.center().y
+        let primary_font = FontId::new(23.0 * self.prefs.font_scale, FontFamily::Name(BOLD_FAMILY.into()));
+        let secondary_font = FontId::new(15.5 * self.prefs.font_scale, FontFamily::Proportional);
+        let secondary_color = Color32::from_rgba_unmultiplied(255, 255, 255, 145);
+
+        let clipped = painter.with_clip_rect(rect);
+        let primary_galley = layout_centered_wrapped(&clipped, &primary, primary_font.clone(), Color32::WHITE, max_w);
+        let secondary_galley = if secondary.is_empty() {
+            None
         } else {
-            rect.center().y - 14.0
+            Some(layout_centered_wrapped(
+                &clipped,
+                &secondary,
+                secondary_font.clone(),
+                secondary_color,
+                max_w,
+            ))
         };
-        paint_centered_line(
-            painter,
-            Pos2::new(rect.center().x, y1),
+
+        let gap = 10.0 * self.prefs.font_scale;
+        let total_h = primary_galley.size().y
+            + secondary_galley
+                .as_ref()
+                .map(|g| gap + g.size().y)
+                .unwrap_or(0.0);
+        let top_y = rect.center().y - total_h * 0.5;
+
+        let p_shadow = layout_centered_wrapped(
+            &clipped,
             &primary,
-            FontId::new(23.0 * self.prefs.font_scale, FontFamily::Name(BOLD_FAMILY.into())),
-            Color32::WHITE,
+            primary_font,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 190),
             max_w,
         );
-        if !secondary.is_empty() {
-            paint_centered_line(
-                painter,
-                Pos2::new(rect.center().x, rect.center().y + 19.0),
+        let center_x = rect.center().x;
+        clipped.galley(Pos2::new(center_x, top_y + 1.5), p_shadow, Color32::BLACK);
+        let primary_h = primary_galley.size().y;
+        clipped.galley(Pos2::new(center_x, top_y), primary_galley, Color32::WHITE);
+
+        if let Some(s_galley) = secondary_galley {
+            let s_shadow = layout_centered_wrapped(
+                &clipped,
                 &secondary,
-                FontId::new(15.5 * self.prefs.font_scale, FontFamily::Proportional),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+                secondary_font,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 max_w,
             );
+            let s_y = top_y + primary_h + gap;
+            clipped.galley(Pos2::new(center_x, s_y + 1.5), s_shadow, Color32::BLACK);
+            clipped.galley(Pos2::new(center_x, s_y), s_galley, secondary_color);
         }
     }
 
@@ -1183,6 +1210,18 @@ fn paint_centered_status(painter: &egui::Painter, rect: Rect, text: &str, font_s
         rect.center().y - galley.size().y * 0.5,
     );
     painter.galley(pos, galley, Color32::WHITE);
+}
+
+fn layout_centered_wrapped(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, max_width);
+    job.halign = egui::Align::Center;
+    painter.layout_job(job)
 }
 
 fn paint_centered_line(
