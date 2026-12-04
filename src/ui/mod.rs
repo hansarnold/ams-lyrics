@@ -1,4 +1,5 @@
 mod app;
+pub mod control;
 pub mod fonts;
 mod hud;
 pub mod mpris_client;

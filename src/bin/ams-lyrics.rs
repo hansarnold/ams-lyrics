@@ -1,17 +1,17 @@
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use ams_mpris::lyrics::cache::LyricsCache;
+use ams_mpris::ui::control::{send_control_command, spawn_control_service, ControlEvent};
 use ams_mpris::ui::mpris_client::{spawn_backend, PlaybackSnapshot};
 use ams_mpris::ui::AppleLyricsApp;
 use anyhow::Result;
 use clap::Parser;
 use eframe::egui;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -36,28 +36,114 @@ struct Cli {
     /// Toggle click-through lock on an already-running `ams-lyrics` instance and exit.
     #[arg(long)]
     toggle_lock: bool,
+
+    /// Quit an already-running `ams-lyrics` instance and exit.
+    #[arg(long)]
+    quit: bool,
 }
 
-fn pid_file_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("ams-lyrics.pid")
+/// Find other running `ams-lyrics` processes owned by the current user (excluding self).
+fn find_other_ams_lyrics_pids() -> Vec<u32> {
+    let my_pid = std::process::id();
+    let my_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+    let mut pids = Vec::new();
+
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return pids;
+    };
+
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        if let Some(uid) = my_uid {
+            if entry.metadata().ok().map(|m| m.uid()) != Some(uid) {
+                continue;
+            }
+        }
+        let comm_path = entry.path().join("comm");
+        if let Ok(comm) = fs::read_to_string(comm_path) {
+            if comm.trim() == "ams-lyrics" {
+                pids.push(pid);
+            }
+        }
+    }
+
+    pids.sort_unstable();
+    pids
 }
 
-fn send_toggle_lock_signal() -> Result<()> {
-    let path = pid_file_path();
-    let pid_str = fs::read_to_string(&path).map_err(|_| {
-        anyhow::anyhow!("No running ams-lyrics instance found ({})", path.display())
-    })?;
-    let pid = pid_str.trim();
-    let status = Command::new("kill").args(["-USR1", pid]).status()?;
-    if status.success() {
-        println!("Toggled click-through lock on ams-lyrics (PID {pid})");
+/// Send a Unix signal (`-USR1`, `-TERM`, etc.) to any other running `ams-lyrics` instances.
+fn signal_other_instances(signal: &str) -> Vec<u32> {
+    let mut signaled = Vec::new();
+    for pid in find_other_ams_lyrics_pids() {
+        let pid_str = pid.to_string();
+        if let Ok(status) = Command::new("kill").args([signal, &pid_str]).status() {
+            if status.success() {
+                signaled.push(pid);
+            }
+        }
+    }
+    signaled
+}
+
+fn handle_toggle_lock() -> Result<()> {
+    match send_control_command(ControlEvent::ToggleLock) {
+        Ok(true) => {
+            println!("Toggled click-through lock on ams-lyrics");
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(err) => {
+            debug!("D-Bus ToggleLock failed, falling back to SIGUSR1: {err}");
+        }
+    }
+
+    let signaled = signal_other_instances("-USR1");
+    if !signaled.is_empty() {
+        let pids = signaled
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Toggled click-through lock on ams-lyrics (SIGUSR1 -> PID {pids})");
         Ok(())
     } else {
-        anyhow::bail!("Failed to signal ams-lyrics (PID {pid})")
+        anyhow::bail!("No running ams-lyrics instance found")
     }
+}
+
+fn handle_quit() -> Result<()> {
+    match send_control_command(ControlEvent::Quit) {
+        Ok(true) => {
+            println!("Quit existing ams-lyrics instance");
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(err) => {
+            debug!("D-Bus Quit failed, falling back to SIGTERM: {err}");
+        }
+    }
+
+    let signaled = signal_other_instances("-TERM");
+    if !signaled.is_empty() {
+        let pids = signaled
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Stopped ams-lyrics (SIGTERM -> PID {pids})");
+    } else {
+        println!("No running ams-lyrics instance found");
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -69,16 +155,30 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    if cli.toggle_lock {
-        return send_toggle_lock_signal();
+    if cli.quit {
+        return handle_quit();
     }
 
-    let pid_path = pid_file_path();
-    let _ = fs::write(&pid_path, std::process::id().to_string());
+    if cli.toggle_lock {
+        return handle_toggle_lock();
+    }
+
+    // Single-instance check: relaunching unlocks an already-running overlay instead of
+    // opening a duplicate window.
+    match send_control_command(ControlEvent::Unlock) {
+        Ok(true) => {
+            println!("Unlocked existing ams-lyrics instance");
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(err) => {
+            warn!("Could not query existing ams-lyrics D-Bus instance: {err}");
+        }
+    }
 
     let snapshot = Arc::new(RwLock::new(PlaybackSnapshot::default()));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let lock_toggle_flag = Arc::new(AtomicBool::new(false));
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
 
     let startup_prefs = LyricsCache::open().load_prefs();
     let effective_compact = cli.compact || startup_prefs.compact_mode;
@@ -111,8 +211,9 @@ fn main() -> Result<()> {
     let start_compact = cli.compact;
     let start_bare = cli.bare;
     let snap_for_ui = Arc::clone(&snapshot);
-    let lock_for_ui = Arc::clone(&lock_toggle_flag);
     let mut cmd_rx_opt = Some(cmd_rx);
+    let mut control_tx_opt = Some(control_tx);
+    let mut control_rx_opt = Some(control_rx);
 
     info!("Starting Apple Music-style floating lyrics overlay...");
 
@@ -125,42 +226,28 @@ fn main() -> Result<()> {
                 egui_ctx.request_repaint();
             });
 
-            // Spawn SIGUSR1 listener thread for click-through unlock from CLI / desktop shortcut.
-            let flag_sig = Arc::clone(&lock_toggle_flag);
-            let repaint_sig = Arc::clone(&repaint_cb);
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async move {
-                    if let Ok(mut sig) = tokio::signal::unix::signal(
-                        tokio::signal::unix::SignalKind::user_defined1(),
-                    ) {
-                        while sig.recv().await.is_some() {
-                            flag_sig.store(true, Ordering::SeqCst);
-                            repaint_sig();
-                        }
-                    }
-                });
-            });
+            if let Some(ctrl_tx) = control_tx_opt.take() {
+                spawn_control_service(ctrl_tx, Arc::clone(&repaint_cb));
+            }
 
             if let Some(rx) = cmd_rx_opt.take() {
                 spawn_backend(preferred_player, Arc::clone(&snapshot), rx, repaint_cb);
             }
 
+            let ctrl_rx = control_rx_opt
+                .take()
+                .expect("eframe creator should only run once");
+
             Ok(Box::new(AppleLyricsApp::new(
                 cc,
                 snap_for_ui,
                 cmd_tx,
-                lock_for_ui,
+                ctrl_rx,
                 start_compact,
                 start_bare,
             )))
         }),
     );
-
-    let _ = fs::remove_file(&pid_path);
 
     res.map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }

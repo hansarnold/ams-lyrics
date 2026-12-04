@@ -22,7 +22,7 @@ It consists of two decoupled binaries:
 - **Enhanced word-by-word & bilingual support**: Parses standard LRC, multi-timestamp LRC, Enhanced word-synced `<mm:ss.xx>` LRC, and dual-language translations.
 - **LRCLIB primary + NetEase fallback + local cache**: Exact `/api/get` lookup with duration-scored `/api/search` fallback; cached under `~/.cache/ams-lyrics/`.
 - **Per-song timing offset & remembered geometry**: Adjust `±0.2s` on the fly with per-track persistence, and keep window position and custom sizes across restarts.
-- **Zero-clutter hover HUD & click-through lock**: Controls fade in only on hover; lock click-through mode and unlock anytime via `ams-lyrics --toggle-lock`.
+- **Zero-clutter hover HUD & click-through lock**: Controls fade in only on hover; lock click-through mode and unlock anytime by clicking the **AMS Lyrics** app icon (single-instance unlock-on-relaunch) or running `ams-lyrics --toggle-lock`.
 
 ## Quick Start
 
@@ -66,11 +66,14 @@ In a second terminal (or from your desktop application menu after installing):
 ./target/release/ams-lyrics
 ```
 
-Optional startup flags:
+Optional CLI flags:
 - `--compact`: Start in 2-line floating subtitle bar mode
 - `--bare`: Start in fully transparent floating-text mode (no card backdrop)
 - `--player <NAME>`: Pin to a specific MPRIS2 player (defaults to preferring `iphone_ams`)
-- `--toggle-lock`: Toggle click-through lock on a running `ams-lyrics` instance
+- `--toggle-lock`: Toggle click-through lock on a running `ams-lyrics` instance (via Session D-Bus, with `SIGUSR1` fallback)
+- `--quit`: Cleanly close a running `ams-lyrics` instance (via Session D-Bus, with `SIGTERM` fallback)
+
+**Single-instance & Click-Icon-to-Unlock:** Launching `ams-lyrics` (or clicking the **AMS Lyrics** icon in your application launcher/dock) while an instance is already running automatically sends `Unlock` to the existing window instead of opening a duplicate overlay. You can also right-click the desktop icon for **Toggle Click-Through Lock** and **Quit Lyrics Overlay** actions.
 
 ### Keyboard Shortcuts (when overlay is focused & unlocked)
 
@@ -81,10 +84,29 @@ Optional startup flags:
 | `C` | Toggle Multi-line Card ↔ 2-line Compact Bar |
 | `G` | Toggle Frosted Glass ↔ Bare Floating Text |
 | `+` / `-` | Increase / decrease font size |
-| `L` | Lock click-through mode (unlock via `ams-lyrics --toggle-lock`) |
+| `L` | Lock click-through mode (unlock by clicking the app icon or `ams-lyrics --toggle-lock`) |
 | `Esc` | Close overlay |
 
 *(Tip: Bind `ams-lyrics --toggle-lock` to a GNOME/KDE custom keyboard shortcut such as `Super+Alt+L` to lock or unlock click-through anytime.)*
+
+### Session D-Bus Control (`io.github.hansarnold.AmsLyrics`)
+
+A running `ams-lyrics` overlay registers a single-instance control service on your Session D-Bus:
+
+- **Bus name:** `io.github.hansarnold.AmsLyrics`
+- **Object path:** `/io/github/hansarnold/AmsLyrics`
+- **Interface:** `io.github.hansarnold.AmsLyrics`
+- **Methods:** `ToggleLock()`, `Unlock()`, `Quit()`
+
+For example, you can control the overlay directly with `gdbus` or `busctl`:
+
+```bash
+busctl --user call io.github.hansarnold.AmsLyrics /io/github/hansarnold/AmsLyrics io.github.hansarnold.AmsLyrics ToggleLock
+busctl --user call io.github.hansarnold.AmsLyrics /io/github/hansarnold/AmsLyrics io.github.hansarnold.AmsLyrics Unlock
+busctl --user call io.github.hansarnold.AmsLyrics /io/github/hansarnold/AmsLyrics io.github.hansarnold.AmsLyrics Quit
+```
+
+`SIGUSR1` (`pkill -USR1 ams-lyrics`) is also kept for backward compatibility.
 
 ## Installation & Packaging
 

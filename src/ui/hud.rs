@@ -236,7 +236,7 @@ impl AppleLyricsApp {
 
                     if hud_chip(ui, "Lock", a, false)
                         .on_hover_text(
-                            "Enable click-through lock (L). Unlock via `ams-lyrics --toggle-lock`",
+                            "Enable click-through lock (L). Unlock by clicking app icon or `ams-lyrics --toggle-lock`",
                         )
                         .clicked()
                     {

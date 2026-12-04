@@ -10,7 +10,7 @@ Categories=AudioVideo;Audio;Music;Player;
 Keywords=lyrics;apple music;iphone;mpris;bluetooth;ams;
 StartupNotify=false
 StartupWMClass=ams-lyrics
-Actions=Compact;Bare;ToggleLock;
+Actions=Compact;Bare;ToggleLock;Quit;
 
 [Desktop Action Compact]
 Name=Launch Compact Bar Mode
@@ -23,3 +23,7 @@ Exec=ams-lyrics --bare
 [Desktop Action ToggleLock]
 Name=Toggle Click-Through Lock
 Exec=ams-lyrics --toggle-lock
+
+[Desktop Action Quit]
+Name=Quit Lyrics Overlay
+Exec=ams-lyrics --quit
