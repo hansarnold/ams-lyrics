@@ -365,7 +365,7 @@ impl eframe::App for AppleLyricsApp {
                         full_rect,
                         CornerRadius::same(18),
                         bg,
-                        Stroke::new(1.0, border),
+                        Stroke::new(1.0_f32, border),
                         StrokeKind::Inside,
                     );
                 }
@@ -424,7 +424,7 @@ impl eframe::App for AppleLyricsApp {
                     painter.line_segment(
                         [Pos2::new(x0, y), Pos2::new(x1, y)],
                         Stroke::new(
-                            2.0,
+                            2.0_f32,
                             Color32::from_rgba_unmultiplied(
                                 255,
                                 255,
@@ -436,7 +436,7 @@ impl eframe::App for AppleLyricsApp {
                     painter.line_segment(
                         [Pos2::new(x0, y), Pos2::new(x0 + (x1 - x0) * prog, y)],
                         Stroke::new(
-                            2.0,
+                            2.0_f32,
                             Color32::from_rgba_unmultiplied(
                                 255,
                                 255,

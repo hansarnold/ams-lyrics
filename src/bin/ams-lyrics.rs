@@ -91,7 +91,7 @@ fn main() -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Apple Music Lyrics")
         .with_inner_size(initial_size)
-        .with_min_inner_size([280.0, 96.0])
+        .with_min_inner_size([280.0_f32, 96.0_f32])
         .with_transparent(true)
         .with_decorations(false)
         .with_always_on_top()

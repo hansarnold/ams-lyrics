@@ -49,7 +49,7 @@ pub(crate) fn paint_apple_glass_backdrop(
         rect,
         radius,
         Stroke::new(
-            1.0,
+            1.0_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha),
         ),
         StrokeKind::Inside,

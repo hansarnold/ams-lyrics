@@ -129,7 +129,7 @@ impl AppleLyricsApp {
             CornerRadius::same(15),
             Color32::from_rgba_unmultiplied(28, 30, 38, (215.0 * a) as u8),
             Stroke::new(
-                1.0,
+                1.0_f32,
                 Color32::from_rgba_unmultiplied(255, 255, 255, (35.0 * a) as u8),
             ),
             StrokeKind::Inside,
@@ -266,7 +266,7 @@ impl AppleLyricsApp {
                 Pos2::new(full_rect.right() - 12.0, full_rect.bottom() - 5.0),
                 Pos2::new(full_rect.right() - 5.0, full_rect.bottom() - 12.0),
             ],
-            Stroke::new(1.5, grip_col),
+            Stroke::new(1.5_f32, grip_col),
         );
     }
 }
@@ -286,7 +286,7 @@ pub(crate) fn paint_toast(painter: &egui::Painter, rect: Rect, msg: &str) {
         pill,
         CornerRadius::same(12),
         Color32::from_rgba_unmultiplied(15, 16, 22, 230),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
         StrokeKind::Inside,
     );
     painter.galley(
@@ -317,7 +317,7 @@ fn draw_close_button(ui: &mut egui::Ui, rect: Rect, alpha: f32) -> Response {
     let center = rect.center();
     let half = 3.8;
     let stroke = Stroke::new(
-        1.6,
+        1.6_f32,
         Color32::from_rgba_unmultiplied(255, 255, 255, (235.0 * alpha) as u8),
     );
     painter.line_segment(
