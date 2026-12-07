@@ -23,7 +23,7 @@ It consists of two decoupled binaries:
 - **Enhanced word-by-word & bilingual support**: Parses standard LRC, multi-timestamp LRC, Enhanced word-synced `<mm:ss.xx>` LRC, and dual-language translations.
 - **LRCLIB primary + NetEase fallback + local cache**: Exact `/api/get` lookup with duration-scored `/api/search` fallback; cached under `~/.cache/ams-lyrics/`.
 - **Per-song timing offset & remembered geometry**: Adjust `±0.2s` on the fly with per-track persistence, and keep window position and custom sizes across restarts.
-- **Top-bar system tray icon (pure Rust D-Bus SNI)**: Shows live BLE/playback status at a glance (green when playing music, amber when paused/filtered, gray when disconnected/offline) with a live-updating menu for track info, lyrics source/offset, Play/Pause/Next/Previous, Lock/Unlock Click-Through, Hide/Show Lyrics, and Reconnect BLE & Refresh (gracefully skipped on desktops without a StatusNotifierWatcher; disable via `--no-tray`).
+- **Top-bar system tray icon (pure Rust D-Bus SNI)**: Monochrome HiDPI (22x22 & 44x44) Apple-style Lyrics Quote Bubble silhouette with a status badge dot (green when playing music, amber when paused/filtered, gray when disconnected/offline) and a live-updating menu for track info, lyrics source/offset, Play/Pause/Next/Previous, Lock/Unlock Click-Through, Hide/Show Lyrics, and Reconnect BLE & Refresh (gracefully skipped on desktops without a StatusNotifierWatcher; disable via `--no-tray`).
 - **Zero-clutter hover HUD, hover-only status dot & click-through lock**: The floating lyrics window stays completely clean when not hovered. On hover, controls fade in along with a 7px status dot beside the track title (green/amber/coral) that reveals live BLE/player/filter/lyrics diagnostics in its tooltip. Lock click-through mode and unlock/show anytime from the tray icon, by clicking the **AMS Lyrics** app icon (single-instance show-and-unlock on relaunch), or via `ams-lyrics --toggle-lock`.
 
 ## Quick Start
@@ -132,7 +132,7 @@ ams-mpris --reconnect
 
 ### Local User Install (`packaging/install.sh`)
 
-To build and install binaries into `~/.local/bin`, install the user `systemd` service (with `--auto-pair` enabled), and register the desktop entry in `~/.local/share/applications/ams-lyrics.desktop`:
+To build and install binaries into `~/.local/bin`, install the user `systemd` service (with `--auto-pair` enabled), and register the desktop entry (`~/.local/share/applications/ams-lyrics.desktop`) and vector app icon (`~/.local/share/icons/hicolor/scalable/apps/ams-lyrics.svg`):
 
 ```bash
 ./packaging/install.sh
@@ -168,6 +168,7 @@ System packages install:
 - `/usr/bin/ams-mpris` and `/usr/bin/ams-lyrics`
 - `/usr/lib/systemd/user/ams-mpris.service`
 - `/usr/share/applications/ams-lyrics.desktop`
+- `/usr/share/icons/hicolor/scalable/apps/ams-lyrics.svg`
 - Documentation and license under `/usr/share/doc/` and `/usr/share/licenses/`
 
 ### Building `.deb`, `.rpm`, and Multi-Platform Packages with `cargo-zigbuild`

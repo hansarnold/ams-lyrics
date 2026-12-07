@@ -1,6 +1,6 @@
 [package]
 name = "ams-mpris"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 license = "MIT"
 authors = ["hansarnold"]
@@ -67,6 +67,7 @@ assets = [
     ["target/release/ams-lyrics", "usr/bin/ams-lyrics", "755"],
     ["systemd/ams-mpris.service", "usr/lib/systemd/user/ams-mpris.service", "644"],
     ["packaging/ams-lyrics.desktop", "usr/share/applications/ams-lyrics.desktop", "644"],
+    ["packaging/icons/ams-lyrics.svg", "usr/share/icons/hicolor/scalable/apps/ams-lyrics.svg", "644"],
     ["LICENSE", "usr/share/doc/ams-mpris/LICENSE", "644"],
     ["README.md", "usr/share/doc/ams-mpris/README.md", "644"],
 ]
@@ -95,6 +96,7 @@ assets = [
     { source = "target/release/ams-lyrics", dest = "/usr/bin/ams-lyrics", mode = "755" },
     { source = "systemd/ams-mpris.service", dest = "/usr/lib/systemd/user/ams-mpris.service", mode = "644" },
     { source = "packaging/ams-lyrics.desktop", dest = "/usr/share/applications/ams-lyrics.desktop", mode = "644" },
+    { source = "packaging/icons/ams-lyrics.svg", dest = "/usr/share/icons/hicolor/scalable/apps/ams-lyrics.svg", mode = "644" },
     { source = "LICENSE", dest = "/usr/share/licenses/ams-mpris/LICENSE", mode = "644", doc = true },
     { source = "README.md", dest = "/usr/share/doc/ams-mpris/README.md", mode = "644", doc = true },
 ]

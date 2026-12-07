@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="AMS Lyrics">
+  <defs>
+    <!-- Apple Music coral-red to rose-pink gradient -->
+    <linearGradient id="bgGrad" x1="18%" y1="0%" x2="82%" y2="100%">
+      <stop offset="0%" stop-color="#FF4F79"/>
+      <stop offset="48%" stop-color="#FA2D48"/>
+      <stop offset="100%" stop-color="#D91B42"/>
+    </linearGradient>
+
+    <!-- Seamless translucent top specular glass sheen -->
+    <radialGradient id="sheenGrad" cx="50%" cy="6%" r="62%" fx="50%" fy="0%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Seamless lower ambient depth gradient -->
+    <linearGradient id="bottomDepthGrad" x1="50%" y1="55%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#7A0822" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#7A0822" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <!-- Subtle inner specular rim -->
+    <linearGradient id="rimGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+
+    <!-- Active middle lyric bar gradient -->
+    <linearGradient id="activeBarGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF3B6B"/>
+      <stop offset="55%" stop-color="#FA2D48"/>
+      <stop offset="100%" stop-color="#E01E46"/>
+    </linearGradient>
+
+    <!-- Clip path for the squircle tile -->
+    <clipPath id="tileClip">
+      <rect x="16" y="16" width="480" height="480" rx="112" ry="112"/>
+    </clipPath>
+
+    <!-- Soft ambient drop shadow beneath the white lyrics bubble -->
+    <filter id="bubbleShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#7A0B24" flood-opacity="0.24"/>
+    </filter>
+  </defs>
+
+  <!-- Apple-style continuous rounded-square tile -->
+  <g clip-path="url(#tileClip)">
+    <rect x="16" y="16" width="480" height="480" rx="112" ry="112" fill="url(#bgGrad)"/>
+
+    <!-- Translucent top specular glass sheen -->
+    <rect x="16" y="16" width="480" height="480" fill="url(#sheenGrad)"/>
+
+    <!-- Smooth lower depth vignette -->
+    <rect x="16" y="16" width="480" height="480" fill="url(#bottomDepthGrad)"/>
+  </g>
+
+  <!-- Crisp inner glass rim highlight -->
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" ry="110.5" fill="none" stroke="url(#rimGrad)" stroke-width="3"/>
+
+  <!-- Centered white Apple-style Lyrics Quote Bubble -->
+  <g filter="url(#bubbleShadow)">
+    <path
+      d="M 162 124
+         H 350
+         A 54 54 0 0 1 404 178
+         V 296
+         A 54 54 0 0 1 350 350
+         H 214
+         C 192 350 166 376 142 392
+         C 132 399 119 391 123 379
+         C 129 361 131 348 128.8 338.5
+         A 54 54 0 0 1 108 296
+         V 178
+         A 54 54 0 0 1 162 124
+         Z"
+      fill="#FFFFFF"/>
+  </g>
+
+  <!-- 3 left-aligned rounded horizontal lyric bars -->
+  <!-- Top bar: shorter, softer past/upcoming line -->
+  <rect x="154" y="170" width="126" height="24" rx="12" ry="12" fill="#FA2D48" fill-opacity="0.42"/>
+
+  <!-- Middle bar: longest, boldest active scrolling lyric line -->
+  <rect x="154" y="222" width="204" height="30" rx="15" ry="15" fill="url(#activeBarGrad)" fill-opacity="0.95"/>
+
+  <!-- Bottom bar: medium length, softer upcoming line -->
+  <rect x="154" y="280" width="162" height="24" rx="12" ry="12" fill="#FA2D48" fill-opacity="0.55"/>
+</svg>

@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "ams-mpris"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "bluer",

@@ -11,6 +11,8 @@ UNINSTALL=0
 BIN_DIR="${HOME}/.local/bin"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 APPLICATIONS_DIR="${HOME}/.local/share/applications"
+HICOLOR_DIR="${HOME}/.local/share/icons/hicolor"
+ICONS_DIR="${HICOLOR_DIR}/scalable/apps"
 
 usage() {
     cat <<'EOF'
@@ -24,7 +26,7 @@ Options:
   --no-build        Skip 'cargo build --release' and use existing target/release binaries
   --bin-dir <DIR>   Binary installation directory (default: ~/.local/bin)
   --no-enable       Install systemd user units without enabling/starting ams-mpris.service
-  --uninstall       Remove installed binaries, systemd user units, and desktop entry
+  --uninstall       Remove installed binaries, systemd user units, desktop entry, and icon
   -h, --help        Show this help message
 EOF
 }
@@ -79,12 +81,16 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
         "${BIN_DIR}/ams-lyrics" \
         "${SYSTEMD_USER_DIR}/ams-mpris.service" \
         "${SYSTEMD_USER_DIR}/ams-lyrics.service" \
-        "${APPLICATIONS_DIR}/ams-lyrics.desktop"
+        "${APPLICATIONS_DIR}/ams-lyrics.desktop" \
+        "${ICONS_DIR}/ams-lyrics.svg"
     if have_user_systemd; then
         systemctl --user daemon-reload || true
     fi
     if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "${APPLICATIONS_DIR}" ]]; then
         update-desktop-database "${APPLICATIONS_DIR}" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "${HICOLOR_DIR}" ]]; then
+        gtk-update-icon-cache -f -t "${HICOLOR_DIR}" 2>/dev/null || true
     fi
     echo "Uninstall complete."
     exit 0
@@ -155,8 +161,15 @@ if [[ "${HEADLESS}" -eq 0 ]]; then
     chmod 0644 "${APPLICATIONS_DIR}/ams-lyrics.desktop"
     echo "Installed ${APPLICATIONS_DIR}/ams-lyrics.desktop"
 
+    mkdir -p "${ICONS_DIR}"
+    install -m 0644 "${REPO_ROOT}/packaging/icons/ams-lyrics.svg" "${ICONS_DIR}/ams-lyrics.svg"
+    echo "Installed ${ICONS_DIR}/ams-lyrics.svg"
+
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "${APPLICATIONS_DIR}" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "${HICOLOR_DIR}" 2>/dev/null || true
     fi
 fi
 

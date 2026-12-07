@@ -211,8 +211,9 @@ build_tarball() {
         if [[ -f "${REPO_ROOT}/systemd/ams-lyrics.service" ]]; then
             install -m 0644 "${REPO_ROOT}/systemd/ams-lyrics.service" "${stage_dir}/lib/systemd/user/ams-lyrics.service"
         fi
-        mkdir -p "${stage_dir}/share/applications"
+        mkdir -p "${stage_dir}/share/applications" "${stage_dir}/share/icons/hicolor/scalable/apps"
         install -m 0644 "${REPO_ROOT}/packaging/ams-lyrics.desktop" "${stage_dir}/share/applications/ams-lyrics.desktop"
+        install -m 0644 "${REPO_ROOT}/packaging/icons/ams-lyrics.svg" "${stage_dir}/share/icons/hicolor/scalable/apps/ams-lyrics.svg"
     fi
 
     local archive_path="${OUT_DIR}/${stage_name}.tar.gz"

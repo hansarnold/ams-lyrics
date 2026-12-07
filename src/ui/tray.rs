@@ -6,9 +6,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::ui::control::ControlEvent;
+use crate::ui::icon::tray_icon_pixmaps;
 use crate::ui::mpris_client::{LyricsLoadState, PlaybackSnapshot, UiCommand};
-
-const ICON_SIZE: i32 = 22;
 
 /// High-level visual state shared by the system tray icon and hover status dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,120 +247,20 @@ pub fn escape_menu_label(text: &str) -> String {
     text.replace('_', "__")
 }
 
-/// Distance from point `p` to line segment `a..=b`.
-fn segment_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let abx = bx - ax;
-    let aby = by - ay;
-    let len_sq = abx * abx + aby * aby;
-    let t = if len_sq > 1e-6 {
-        (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let cx = ax + abx * t;
-    let cy = ay + aby * t;
-    ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
-}
-
-/// Signed distance to a slightly tilted elliptical note head.
-fn note_head_sdf(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
-    // Rotate by -20 degrees for a classic musical note tilt.
-    let dx = px - cx;
-    let dy = py - cy;
-    let cos_a = 0.9397_f32;
-    let sin_a = -0.3420_f32;
-    let u = dx * cos_a - dy * sin_a;
-    let v = dx * sin_a + dy * cos_a;
-    let k = ((u / rx).powi(2) + (v / ry).powi(2)).sqrt();
-    (k - 1.0) * rx.min(ry)
-}
-
-/// Generate a crisp 22x22 ARGB32 (network byte order) circular badge icon with a beamed music note.
-pub fn generate_tray_icon(state: ConnectionVisualState) -> ksni::Icon {
-    let (base_r, base_g, base_b) = match state {
-        ConnectionVisualState::ActiveMusic => (52.0_f32, 199.0_f32, 89.0_f32), // #34C759
-        ConnectionVisualState::ConnectedIdleOrFiltered => (245.0_f32, 176.0_f32, 20.0_f32), // Amber
-        ConnectionVisualState::Disconnected => (122.0_f32, 127.0_f32, 138.0_f32), // Slate gray
-    };
-    let (note_r, note_g, note_b) = match state {
-        ConnectionVisualState::ActiveMusic => (255.0_f32, 255.0_f32, 255.0_f32),
-        ConnectionVisualState::ConnectedIdleOrFiltered => (255.0_f32, 255.0_f32, 255.0_f32),
-        ConnectionVisualState::Disconnected => (235.0_f32, 238.0_f32, 244.0_f32),
-    };
-
-    let size = ICON_SIZE as usize;
-    let mut data = Vec::with_capacity(size * size * 4);
-    let center = (ICON_SIZE as f32 - 1.0) * 0.5; // 10.5
-    let radius = 9.5_f32;
-
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32;
-            let py = y as f32;
-
-            let dist = ((px - center).powi(2) + (py - center).powi(2)).sqrt();
-            let badge_alpha = (radius + 0.5 - dist).clamp(0.0, 1.0);
-
-            if badge_alpha <= 0.001 {
-                data.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-
-            // Subtle vertical depth shading and crisp rim highlight for dark & light panels.
-            let shade = 1.06 - 0.14 * (py / (ICON_SIZE as f32 - 1.0));
-            let rim = (1.0 - (dist - (radius - 0.9)).abs()).clamp(0.0, 1.0) * 0.14;
-            let mut r = (base_r * shade + 255.0 * rim).clamp(0.0, 255.0);
-            let mut g = (base_g * shade + 255.0 * rim).clamp(0.0, 255.0);
-            let mut b = (base_b * shade + 255.0 * rim).clamp(0.0, 255.0);
-
-            // Beamed eighth notes (♫) drawn with smooth SDF primitives.
-            let d_head_l = note_head_sdf(px, py, 7.2, 14.3, 2.2, 1.55);
-            let d_head_r = note_head_sdf(px, py, 13.3, 13.2, 2.2, 1.55);
-            let d_stem_l = segment_dist(px, py, 8.85, 13.8, 8.85, 6.7) - 0.72;
-            let d_stem_r = segment_dist(px, py, 14.95, 12.7, 14.95, 5.7) - 0.72;
-            let d_beam = segment_dist(px, py, 8.85, 6.8, 14.95, 5.8) - 1.05;
-            let note_sdf = d_head_l
-                .min(d_head_r)
-                .min(d_stem_l)
-                .min(d_stem_r)
-                .min(d_beam);
-            let note_cov = (0.5 - note_sdf).clamp(0.0, 1.0);
-
-            if note_cov > 0.0 {
-                r = r * (1.0 - note_cov) + note_r * note_cov;
-                g = g * (1.0 - note_cov) + note_g * note_cov;
-                b = b * (1.0 - note_cov) + note_b * note_cov;
-            }
-
-            let a = (badge_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-            data.push(a);
-            data.push(r.round().clamp(0.0, 255.0) as u8);
-            data.push(g.round().clamp(0.0, 255.0) as u8);
-            data.push(b.round().clamp(0.0, 255.0) as u8);
-        }
-    }
-
-    ksni::Icon {
-        width: ICON_SIZE,
-        height: ICON_SIZE,
-        data,
-    }
-}
-
-fn cached_tray_icon(state: ConnectionVisualState) -> ksni::Icon {
-    static GREEN: OnceLock<ksni::Icon> = OnceLock::new();
-    static AMBER: OnceLock<ksni::Icon> = OnceLock::new();
-    static GRAY: OnceLock<ksni::Icon> = OnceLock::new();
+fn cached_tray_icons(state: ConnectionVisualState) -> Vec<ksni::Icon> {
+    static GREEN: OnceLock<Vec<ksni::Icon>> = OnceLock::new();
+    static AMBER: OnceLock<Vec<ksni::Icon>> = OnceLock::new();
+    static GRAY: OnceLock<Vec<ksni::Icon>> = OnceLock::new();
 
     match state {
         ConnectionVisualState::ActiveMusic => GREEN
-            .get_or_init(|| generate_tray_icon(ConnectionVisualState::ActiveMusic))
+            .get_or_init(|| tray_icon_pixmaps(ConnectionVisualState::ActiveMusic))
             .clone(),
         ConnectionVisualState::ConnectedIdleOrFiltered => AMBER
-            .get_or_init(|| generate_tray_icon(ConnectionVisualState::ConnectedIdleOrFiltered))
+            .get_or_init(|| tray_icon_pixmaps(ConnectionVisualState::ConnectedIdleOrFiltered))
             .clone(),
         ConnectionVisualState::Disconnected => GRAY
-            .get_or_init(|| generate_tray_icon(ConnectionVisualState::Disconnected))
+            .get_or_init(|| tray_icon_pixmaps(ConnectionVisualState::Disconnected))
             .clone(),
     }
 }
@@ -398,7 +297,7 @@ impl ksni::Tray for AmsLyricsTray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![cached_tray_icon(self.state.visual_state())]
+        cached_tray_icons(self.state.visual_state())
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -621,38 +520,30 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_tray_icon_dimensions_and_distinct_colors() {
-        let green = generate_tray_icon(ConnectionVisualState::ActiveMusic);
-        let amber = generate_tray_icon(ConnectionVisualState::ConnectedIdleOrFiltered);
-        let gray = generate_tray_icon(ConnectionVisualState::Disconnected);
+    fn test_cached_tray_icons_dimensions_and_distinct_states() {
+        let green = cached_tray_icons(ConnectionVisualState::ActiveMusic);
+        let amber = cached_tray_icons(ConnectionVisualState::ConnectedIdleOrFiltered);
+        let gray = cached_tray_icons(ConnectionVisualState::Disconnected);
 
-        for icon in [&green, &amber, &gray] {
-            assert_eq!(icon.width, 22);
-            assert_eq!(icon.height, 22);
-            assert_eq!(icon.data.len(), 22 * 22 * 4);
-            // Corner pixel (0, 0) must be fully transparent.
-            assert_eq!(&icon.data[0..4], &[0, 0, 0, 0]);
+        for icons in [&green, &amber, &gray] {
+            assert_eq!(icons.len(), 2);
+            assert_eq!((icons[0].width, icons[0].height), (22, 22));
+            assert_eq!(icons[0].data.len(), 22 * 22 * 4);
+            assert_eq!((icons[1].width, icons[1].height), (44, 44));
+            assert_eq!(icons[1].data.len(), 44 * 44 * 4);
+            for icon in icons {
+                // Corner pixel (0, 0) must be fully transparent.
+                assert_eq!(&icon.data[0..4], &[0, 0, 0, 0]);
+                assert!(icon.data.iter().any(|&b| b != 0));
+            }
         }
 
-        // Sample an interior badge pixel (x=4, y=10 -> inside circle, outside note strokes).
-        let idx = (10 * 22 + 4) * 4;
-        let g_px = &green.data[idx..idx + 4];
-        let a_px = &amber.data[idx..idx + 4];
-        let z_px = &gray.data[idx..idx + 4];
-
-        // All interior badge pixels should be opaque.
-        assert_eq!(g_px[0], 255);
-        assert_eq!(a_px[0], 255);
-        assert_eq!(z_px[0], 255);
-
-        // Green icon has dominant G channel; amber has high R & G and low B; gray has balanced RGB.
-        assert!(g_px[2] > g_px[1] && g_px[2] > g_px[3], "green px: {g_px:?}");
-        assert!(a_px[1] > a_px[3] && a_px[2] > a_px[3], "amber px: {a_px:?}");
-        assert!(
-            (z_px[1] as i16 - z_px[2] as i16).abs() <= 15
-                && (z_px[2] as i16 - z_px[3] as i16).abs() <= 15,
-            "gray px: {z_px:?}"
-        );
+        // All three visual states produce distinct 22x22 and 44x44 pixmaps.
+        for idx in 0..2 {
+            assert_ne!(green[idx].data, amber[idx].data);
+            assert_ne!(amber[idx].data, gray[idx].data);
+            assert_ne!(green[idx].data, gray[idx].data);
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use ams_mpris::lyrics::cache::LyricsCache;
 use ams_mpris::ui::control::{send_control_command, spawn_control_service, ControlEvent};
+use ams_mpris::ui::icon::app_window_icon;
 use ams_mpris::ui::mpris_client::{spawn_backend, PlaybackSnapshot};
 use ams_mpris::ui::tray::{spawn_tray, TrayHandle};
 use ams_mpris::ui::AppleLyricsApp;
@@ -209,6 +210,7 @@ fn main() -> Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Apple Music Lyrics")
+        .with_icon(app_window_icon())
         .with_inner_size(initial_size)
         .with_min_inner_size([280.0_f32, 96.0_f32])
         .with_transparent(true)
