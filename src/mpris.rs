@@ -301,6 +301,7 @@ pub fn build_status_map(st: &MediaState) -> HashMap<String, OwnedValue> {
         "last_event_age_secs".to_string(),
         OwnedValue::from(st.last_event_age_secs()),
     );
+    insert_status_string(&mut map, "last_error", &st.last_error);
 
     map
 }
@@ -497,7 +498,7 @@ mod tests {
         );
 
         let map = build_status_map(&st);
-        assert_eq!(map.len(), 14);
+        assert_eq!(map.len(), 15);
         assert!(bool::try_from(&map["ble_connected"]).unwrap());
         assert_eq!(
             String::try_from(map["device_name"].clone()).unwrap(),
@@ -536,6 +537,15 @@ mod tests {
         assert!(i64::try_from(&map["position_ms"]).unwrap() >= 15_000);
         assert_eq!(i64::try_from(&map["duration_ms"]).unwrap(), 200_000);
         assert!(i64::try_from(&map["last_event_age_secs"]).unwrap() >= 0);
+        assert_eq!(String::try_from(map["last_error"].clone()).unwrap(), "");
+
+        st.last_error = "Failed to subscribe to AMS Entity Update: Not connected".to_string();
+        let with_err = build_status_map(&st);
+        assert_eq!(
+            String::try_from(with_err["last_error"].clone()).unwrap(),
+            "Failed to subscribe to AMS Entity Update: Not connected"
+        );
+        st.last_error.clear();
 
         // Switching to a video app clears exposed title/artist/album/position/duration and sets filtered_reason.
         st.apply_attribute_at(

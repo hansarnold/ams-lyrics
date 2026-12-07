@@ -24,6 +24,9 @@ pub(crate) fn format_status_tooltip(snap: &PlaybackSnapshot) -> String {
         lines.push("Status: ams-mpris daemon offline".to_string());
     } else if !snap.ble_connected {
         lines.push("Status: iPhone disconnected (daemon running)".to_string());
+        if !snap.last_error.trim().is_empty() {
+            lines.push(format!("Error: {}", snap.last_error.trim()));
+        }
     } else {
         let device = if snap.device_name.trim().is_empty() {
             "iPhone"
@@ -469,6 +472,19 @@ mod tests {
         let tip_off = format_status_tooltip(&offline);
         assert!(tip_off.contains("daemon offline"));
         assert!(tip_off.contains("Lyrics: Idle"));
+        assert!(!tip_off.contains("Error:"));
+
+        let disconnected_err = PlaybackSnapshot {
+            daemon_running: true,
+            ble_connected: false,
+            last_error: "Failed to subscribe to AMS Entity Update: Not connected (try restarting the bluetooth service if stuck)".to_string(),
+            ..Default::default()
+        };
+        let tip_err = format_status_tooltip(&disconnected_err);
+        assert!(tip_err.contains("Status: iPhone disconnected (daemon running)"));
+        assert!(tip_err.contains(
+            "Error: Failed to subscribe to AMS Entity Update: Not connected (try restarting the bluetooth service if stuck)"
+        ));
 
         let connected = PlaybackSnapshot {
             daemon_running: true,
@@ -478,6 +494,7 @@ mod tests {
             ios_player_name: "Bilibili".to_string(),
             filtered_reason: "Video app filtered: Bilibili".to_string(),
             last_event_age_secs: 5,
+            last_error: "stale error should be hidden when connected".to_string(),
             user_offset_ms: 200,
             lyrics: LyricsLoadState::Ready(ResolvedLyrics {
                 parsed: ParsedLyrics {
@@ -496,5 +513,6 @@ mod tests {
         assert!(tip.contains("Filtered: Video app filtered: Bilibili"));
         assert!(tip.contains("Last BLE event: 5s ago"));
         assert!(tip.contains("Lyrics: LRCLIB · Cache (+0.2s)"));
+        assert!(!tip.contains("Error:"));
     }
 }

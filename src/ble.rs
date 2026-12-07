@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use bluer::adv::Advertisement;
+use bluer::adv::{Advertisement, AdvertisementHandle};
 use bluer::agent::{Agent, AgentHandle};
 use bluer::gatt::local::{
     Application, Characteristic as LocalCharacteristic, CharacteristicRead, Service as LocalService,
@@ -24,8 +24,158 @@ use crate::ams::{
 };
 use crate::state::{MediaState, StateChange};
 
-/// Cooldown applied to a BLE device address after an AMS session fails (e.g. stale BlueZ RPA).
-const FAILED_DEVICE_COOLDOWN: Duration = Duration::from_secs(10);
+/// Initial backoff duration applied to a BLE device address after an AMS session fails.
+const BASE_BACKOFF_SECS: u64 = 10;
+/// Maximum exponential backoff cap for repeated failures on the same BLE device address.
+const MAX_BACKOFF_SECS: u64 = 60;
+/// Upper bound on single-device BlueZ cleanup operations (`disconnect` / `remove_device`).
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Actionable hint appended once a device fails repeatedly without recovering.
+const STUCK_BLUETOOTH_HINT: &str = " (try restarting the bluetooth service if stuck)";
+
+#[derive(Debug, Clone, Copy)]
+struct FailureState {
+    failures: u32,
+    cooldown_until: Instant,
+}
+
+fn backoff_duration(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(3);
+    let secs = BASE_BACKOFF_SECS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_BACKOFF_SECS);
+    Duration::from_secs(secs)
+}
+
+fn record_failure(
+    failure_states: &mut HashMap<Address, FailureState>,
+    addr: Address,
+    now: Instant,
+) -> (u32, Duration) {
+    let count = failure_states
+        .get(&addr)
+        .map_or(1, |st| st.failures.saturating_add(1));
+    let delay = backoff_duration(count);
+    failure_states.insert(
+        addr,
+        FailureState {
+            failures: count,
+            cooldown_until: now + delay,
+        },
+    );
+    (count, delay)
+}
+
+fn is_disconnected_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("not connected")
+        || lower.contains("notconnected")
+        || lower.contains("disconnected")
+        || lower.contains("connection abort")
+}
+
+fn format_session_error(raw: &str, consecutive_failures: u32) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = if single_line.is_empty() {
+        "BLE AMS session failed".to_string()
+    } else {
+        single_line
+    };
+    if consecutive_failures >= 3 {
+        format!("{base}{STUCK_BLUETOOTH_HINT}")
+    } else {
+        base
+    }
+}
+
+async fn register_ams_advertisement(
+    adapter: &Adapter,
+    advertise_name: &str,
+) -> Result<AdvertisementHandle> {
+    let mut solicit_uuids = BTreeSet::new();
+    solicit_uuids.insert(AMS_SERVICE_UUID);
+
+    let adv = Advertisement {
+        advertisement_type: bluer::adv::Type::Peripheral,
+        solicit_uuids,
+        local_name: Some(advertise_name.to_string()),
+        discoverable: Some(true),
+        ..Default::default()
+    };
+
+    adapter
+        .advertise(adv)
+        .await
+        .context("Failed to register BLE Peripheral advertisement soliciting AMS")
+}
+
+async fn handle_manual_reconnect(
+    adapter: &Adapter,
+    cfg: &BleConfig,
+    adv_handle: &mut Option<AdvertisementHandle>,
+    failure_states: &mut HashMap<Address, FailureState>,
+    state: &Arc<RwLock<MediaState>>,
+) {
+    failure_states.clear();
+    {
+        let mut st = state.write().await;
+        st.last_error.clear();
+    }
+
+    if !cfg.advertise {
+        return;
+    }
+
+    // Drop the existing LEAdvertisement1 handle and re-register so iOS sees a fresh AMS wake-up.
+    let _ = adv_handle.take();
+    sleep(Duration::from_millis(150)).await;
+    match register_ams_advertisement(adapter, &cfg.advertise_name).await {
+        Ok(handle) => {
+            *adv_handle = Some(handle);
+            let mut st = state.write().await;
+            st.advertising = true;
+            info!(
+                "Re-registered BLE Peripheral advertisement '{}' on {}",
+                cfg.advertise_name,
+                adapter.name()
+            );
+        }
+        Err(err) => {
+            let mut st = state.write().await;
+            st.advertising = false;
+            warn!("Failed to re-register BLE advertisement on reconnect: {err:#}");
+        }
+    }
+}
+
+async fn cleanup_stale_device(adapter: &Adapter, device: &Device, addr: Address) {
+    if !device.is_connected().await.unwrap_or(false) {
+        return;
+    }
+    debug!(
+        "Device {addr} still reports connected after disconnect error; attempting bounded disconnect"
+    );
+    match tokio::time::timeout(CLEANUP_TIMEOUT, device.disconnect()).await {
+        Ok(Ok(())) => debug!("Disconnected stale BlueZ device {addr}"),
+        Ok(Err(err)) => debug!("Bounded disconnect for {addr} returned error: {err}"),
+        Err(_) => debug!(
+            "Bounded disconnect for {addr} timed out after {}s",
+            CLEANUP_TIMEOUT.as_secs()
+        ),
+    }
+
+    if !device.is_paired().await.unwrap_or(true) {
+        debug!("Device {addr} is unpaired; attempting bounded remove_device");
+        match tokio::time::timeout(CLEANUP_TIMEOUT, adapter.remove_device(addr)).await {
+            Ok(Ok(())) => debug!("Removed stale unpaired BlueZ device {addr}"),
+            Ok(Err(err)) => debug!("Bounded remove_device for {addr} returned error: {err}"),
+            Err(_) => debug!(
+                "Bounded remove_device for {addr} timed out after {}s",
+                CLEANUP_TIMEOUT.as_secs()
+            ),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BleConfig {
@@ -172,22 +322,9 @@ pub async fn run_ble_loop(
         }
     };
 
-    let _adv_handle = if cfg.advertise {
-        let mut solicit_uuids = BTreeSet::new();
-        solicit_uuids.insert(AMS_SERVICE_UUID);
-
-        let adv = Advertisement {
-            advertisement_type: bluer::adv::Type::Peripheral,
-            solicit_uuids,
-            local_name: Some(cfg.advertise_name.clone()),
-            discoverable: Some(true),
-            ..Default::default()
-        };
-
-        let handle = adapter
-            .advertise(adv)
-            .await
-            .context("Failed to register BLE Peripheral advertisement soliciting AMS")?;
+    let mut adv_handle: Option<AdvertisementHandle> = if cfg.advertise {
+        let handle = register_ams_advertisement(&adapter, &cfg.advertise_name).await?;
+        let adapter_alias = adapter.alias().await.ok().unwrap_or_default();
 
         info!(
             "BLE Peripheral advertising as '{}' (soliciting Apple Media Service {}) on {}",
@@ -195,10 +332,17 @@ pub async fn run_ble_loop(
             AMS_SERVICE_UUID,
             adapter.name()
         );
-        info!(
-            "On your iPhone: Settings -> Bluetooth -> tap '{}' to pair (audio stays on AirPods/iPhone).",
-            cfg.advertise_name
-        );
+        if !adapter_alias.is_empty() && adapter_alias != cfg.advertise_name {
+            info!(
+                "On your iPhone: Settings -> Bluetooth -> tap '{}' (or adapter alias '{}') to pair (audio stays on AirPods/iPhone).",
+                cfg.advertise_name, adapter_alias
+            );
+        } else {
+            info!(
+                "On your iPhone: Settings -> Bluetooth -> tap '{}' to pair (audio stays on AirPods/iPhone).",
+                cfg.advertise_name
+            );
+        }
         Some(handle)
     } else {
         info!(
@@ -211,11 +355,11 @@ pub async fn run_ble_loop(
     {
         let mut st = state.write().await;
         st.adapter_name = adapter.name().to_string();
-        st.advertising = _adv_handle.is_some();
+        st.advertising = adv_handle.is_some();
     }
 
     let mut poll_tick = interval(Duration::from_secs(2));
-    let mut failed_cooldowns: HashMap<Address, Instant> = HashMap::new();
+    let mut failure_states: HashMap<Address, FailureState> = HashMap::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -223,24 +367,23 @@ pub async fn run_ble_loop(
             break;
         }
 
-        // Drain any reconnect requests queued before scanning and clear cooldowns.
+        // Drain any reconnect requests queued before scanning, clear backoff, and re-advertise.
         let mut reconnect_pending = false;
         while reconnect_rx.try_recv().is_ok() {
             reconnect_pending = true;
         }
         if reconnect_pending {
-            info!("Manual BLE reconnect requested; clearing cooldowns and re-scanning");
-            failed_cooldowns.clear();
+            info!(
+                "Manual BLE reconnect requested; clearing backoff, re-advertising, and re-scanning"
+            );
+            handle_manual_reconnect(&adapter, &cfg, &mut adv_handle, &mut failure_states, &state)
+                .await;
         }
-
-        // Prune expired device failure cooldowns.
-        let now = Instant::now();
-        failed_cooldowns.retain(|_, until| *until > now);
 
         // Drain any stale remote commands while disconnected.
         while cmd_rx.try_recv().is_ok() {}
 
-        match find_connected_ams_device(&adapter, cfg.target_device, &failed_cooldowns).await {
+        match find_connected_ams_device(&adapter, cfg.target_device, &failure_states).await {
             Ok(Some((device, chars))) => {
                 let dev_addr = device.address();
                 let dev_name = device
@@ -275,25 +418,42 @@ pub async fn run_ble_loop(
                 {
                     Ok(SessionOutcome::Disconnected) => {
                         info!("AMS session on '{}' disconnected cleanly", dev_name);
-                        failed_cooldowns.remove(&dev_addr);
+                        failure_states.remove(&dev_addr);
                         false
                     }
                     Ok(SessionOutcome::ReconnectRequested) => {
                         info!(
-                            "AMS session on '{}' interrupted for manual reconnect; re-discovering immediately",
+                            "AMS session on '{}' interrupted for manual reconnect; clearing backoff, re-advertising, and re-discovering immediately",
                             dev_name
                         );
-                        failed_cooldowns.clear();
+                        handle_manual_reconnect(
+                            &adapter,
+                            &cfg,
+                            &mut adv_handle,
+                            &mut failure_states,
+                            &state,
+                        )
+                        .await;
                         true
                     }
                     Err(err) => {
+                        let err_chain = format!("{err:#}");
+                        let (failures, delay) =
+                            record_failure(&mut failure_states, dev_addr, Instant::now());
+                        let user_error = format_session_error(&err_chain, failures);
                         warn!(
-                            "AMS session on '{}' ({}) ended with error: {err:#}; cooling down for {}s",
+                            "AMS session on '{}' ({}) ended with error (attempt #{failures}): {err_chain}; backing off for {}s",
                             dev_name,
                             dev_addr,
-                            FAILED_DEVICE_COOLDOWN.as_secs()
+                            delay.as_secs()
                         );
-                        failed_cooldowns.insert(dev_addr, Instant::now() + FAILED_DEVICE_COOLDOWN);
+                        {
+                            let mut st = state.write().await;
+                            st.last_error = user_error;
+                        }
+                        if is_disconnected_error(&err_chain) {
+                            cleanup_stale_device(&adapter, &device, dev_addr).await;
+                        }
                         true
                     }
                 };
@@ -321,8 +481,15 @@ pub async fn run_ble_loop(
             _ = poll_tick.tick() => {}
             _ = recv_reconnect(&mut reconnect_rx) => {
                 while reconnect_rx.try_recv().is_ok() {}
-                info!("Manual BLE reconnect requested; clearing cooldowns and re-scanning");
-                failed_cooldowns.clear();
+                info!("Manual BLE reconnect requested; clearing backoff, re-advertising, and re-scanning");
+                handle_manual_reconnect(
+                    &adapter,
+                    &cfg,
+                    &mut adv_handle,
+                    &mut failure_states,
+                    &state,
+                )
+                .await;
             }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -332,6 +499,7 @@ pub async fn run_ble_loop(
         }
     }
 
+    drop(adv_handle);
     {
         let mut st = state.write().await;
         st.advertising = false;
@@ -340,8 +508,14 @@ pub async fn run_ble_loop(
     Ok(())
 }
 
-fn is_in_cooldown(cooldowns: &HashMap<Address, Instant>, addr: Address, now: Instant) -> bool {
-    cooldowns.get(&addr).is_some_and(|&until| now < until)
+fn is_in_cooldown(
+    failure_states: &HashMap<Address, FailureState>,
+    addr: Address,
+    now: Instant,
+) -> bool {
+    failure_states
+        .get(&addr)
+        .is_some_and(|st| now < st.cooldown_until)
 }
 
 fn sort_device_candidates<T>(candidates: &mut [(bool, bool, Address, T)]) {
@@ -355,7 +529,7 @@ fn sort_device_candidates<T>(candidates: &mut [(bool, bool, Address, T)]) {
 async fn find_connected_ams_device(
     adapter: &Adapter,
     target_device: Option<Address>,
-    failed_cooldowns: &HashMap<Address, Instant>,
+    failure_states: &HashMap<Address, FailureState>,
 ) -> Result<Option<(Device, AmsCharacteristics)>> {
     let addrs = adapter.device_addresses().await?;
     let now = Instant::now();
@@ -368,8 +542,8 @@ async fn find_connected_ams_device(
             }
         }
 
-        if is_in_cooldown(failed_cooldowns, addr, now) {
-            debug!("Skipping device {addr} (in failure cooldown)");
+        if is_in_cooldown(failure_states, addr, now) {
+            debug!("Skipping device {addr} (in failure backoff)");
             continue;
         }
 
@@ -552,6 +726,7 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<SessionOutcome> {
     {
         let mut st = state.write().await;
         st.last_ams_event = Some(Instant::now());
+        st.last_error.clear();
     }
 
     let mut liveness_tick = interval(Duration::from_secs(2));
@@ -583,6 +758,7 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<SessionOutcome> {
                     debug!("Supported AMS remote commands updated: {:?}", cmds);
                     let mut st = state.write().await;
                     st.last_ams_event = Some(Instant::now());
+                    st.last_error.clear();
                     st.supported_commands = cmds;
                 } else {
                     debug!("Remote Command stream closed");
@@ -638,6 +814,7 @@ async fn handle_entity_update(
         debug!("Ignoring short Entity Update packet ({} bytes)", data.len());
         let mut st = state.write().await;
         st.last_ams_event = Some(Instant::now());
+        st.last_error.clear();
         return;
     };
 
@@ -678,6 +855,7 @@ async fn handle_entity_update(
     let (change, summary) = {
         let mut st = state.write().await;
         st.last_ams_event = Some(Instant::now());
+        st.last_error.clear();
         let change = st.apply_attribute(pkt.entity_id, pkt.attribute_id, &pkt.value);
         let summary = if change.any() {
             Some(format!(
@@ -711,25 +889,97 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_failed_device_cooldown_expiry() {
+    fn test_exponential_backoff_progression_and_cap() {
+        assert_eq!(backoff_duration(1), Duration::from_secs(10));
+        assert_eq!(backoff_duration(2), Duration::from_secs(20));
+        assert_eq!(backoff_duration(3), Duration::from_secs(40));
+        assert_eq!(backoff_duration(4), Duration::from_secs(60));
+        assert_eq!(backoff_duration(5), Duration::from_secs(60));
+        assert_eq!(backoff_duration(100), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn test_failed_device_exponential_cooldown_and_expiry() {
         let addr_a = Address::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
         let addr_b = Address::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
-        let now = Instant::now();
-        let mut cooldowns = HashMap::new();
-        cooldowns.insert(addr_a, now + FAILED_DEVICE_COOLDOWN);
+        let t0 = Instant::now();
+        let mut failures = HashMap::new();
 
-        assert!(is_in_cooldown(&cooldowns, addr_a, now));
+        let (count1, delay1) = record_failure(&mut failures, addr_a, t0);
+        assert_eq!((count1, delay1), (1, Duration::from_secs(10)));
+        assert!(is_in_cooldown(&failures, addr_a, t0));
         assert!(is_in_cooldown(
-            &cooldowns,
+            &failures,
             addr_a,
-            now + Duration::from_secs(5)
+            t0 + Duration::from_secs(5)
         ));
         assert!(!is_in_cooldown(
-            &cooldowns,
+            &failures,
             addr_a,
-            now + FAILED_DEVICE_COOLDOWN
+            t0 + Duration::from_secs(10)
         ));
-        assert!(!is_in_cooldown(&cooldowns, addr_b, now));
+        assert!(!is_in_cooldown(&failures, addr_b, t0));
+
+        // Consecutive failures escalate 20s -> 40s -> 60s cap.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(
+            record_failure(&mut failures, addr_a, t1),
+            (2, Duration::from_secs(20))
+        );
+        assert!(is_in_cooldown(
+            &failures,
+            addr_a,
+            t1 + Duration::from_secs(19)
+        ));
+        assert!(!is_in_cooldown(
+            &failures,
+            addr_a,
+            t1 + Duration::from_secs(20)
+        ));
+
+        let t2 = t1 + Duration::from_secs(20);
+        assert_eq!(
+            record_failure(&mut failures, addr_a, t2),
+            (3, Duration::from_secs(40))
+        );
+        let t3 = t2 + Duration::from_secs(40);
+        assert_eq!(
+            record_failure(&mut failures, addr_a, t3),
+            (4, Duration::from_secs(60))
+        );
+        let t4 = t3 + Duration::from_secs(60);
+        assert_eq!(
+            record_failure(&mut failures, addr_a, t4),
+            (5, Duration::from_secs(60))
+        );
+
+        // Clearing on success/reconnect resets the sequence back to 10s.
+        failures.remove(&addr_a);
+        assert_eq!(
+            record_failure(&mut failures, addr_a, t4),
+            (1, Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn test_is_disconnected_error_and_session_error_formatting() {
+        assert!(is_disconnected_error(
+            "Failed to subscribe to AMS Entity Update: Failed: Not connected"
+        ));
+        assert!(is_disconnected_error("org.bluez.Error.NotConnected"));
+        assert!(is_disconnected_error("Peer disconnected unexpectedly"));
+        assert!(is_disconnected_error("Software caused connection abort"));
+        assert!(!is_disconnected_error("Failed: In Progress"));
+
+        let err1 = format_session_error("Failed:\n  Not   connected", 1);
+        assert_eq!(err1, "Failed: Not connected");
+        let err2 = format_session_error("Failed: Not connected", 2);
+        assert_eq!(err2, "Failed: Not connected");
+        let err3 = format_session_error("Failed: Not connected", 3);
+        assert_eq!(
+            err3,
+            "Failed: Not connected (try restarting the bluetooth service if stuck)"
+        );
     }
 
     #[test]

@@ -59,6 +59,7 @@ pub struct TrayState {
     pub device_name: String,
     pub ios_player_name: String,
     pub filtered_reason: String,
+    pub last_error: String,
     pub playing: bool,
     pub title: String,
     pub artist: String,
@@ -76,6 +77,7 @@ impl Default for TrayState {
             device_name: String::new(),
             ios_player_name: String::new(),
             filtered_reason: String::new(),
+            last_error: String::new(),
             playing: false,
             title: String::new(),
             artist: String::new(),
@@ -105,6 +107,7 @@ impl TrayState {
             || self.device_name != snap.device_name
             || self.ios_player_name != snap.ios_player_name
             || self.filtered_reason != snap.filtered_reason
+            || self.last_error != snap.last_error
             || self.playing != snap.playing
             || self.title != snap.title
             || self.artist != snap.artist
@@ -117,6 +120,7 @@ impl TrayState {
             self.device_name.clone_from(&snap.device_name);
             self.ios_player_name.clone_from(&snap.ios_player_name);
             self.filtered_reason.clone_from(&snap.filtered_reason);
+            self.last_error.clone_from(&snap.last_error);
             self.playing = snap.playing;
             self.title.clone_from(&snap.title);
             self.artist.clone_from(&snap.artist);
@@ -163,12 +167,26 @@ impl TrayHandle {
     }
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
 /// Format the connection status header line shown in the tray menu.
 pub fn format_connection_label(state: &TrayState) -> String {
     if !state.daemon_running {
         return "ams-mpris Daemon Offline".to_string();
     }
     if !state.ble_connected {
+        let err = state.last_error.trim();
+        if !err.is_empty() {
+            return format!("iPhone Disconnected — {}", truncate_chars(err, 72));
+        }
         return "iPhone Disconnected (Daemon Running)".to_string();
     }
 
@@ -196,6 +214,20 @@ pub fn format_connection_label(state: &TrayState) -> String {
         format!("Connected: {device} ({})", state.ios_player_name.trim())
     } else {
         format!("Connected: {device}")
+    }
+}
+
+/// Format the multi-line tooltip description shown when hovering the tray icon.
+pub fn format_tray_tooltip_description(state: &TrayState) -> String {
+    let track = format_now_playing_label(state);
+    if state.daemon_running && !state.ble_connected && !state.last_error.trim().is_empty() {
+        format!(
+            "iPhone Disconnected (Daemon Running)\nError: {}\n{track}",
+            state.last_error.trim()
+        )
+    } else {
+        let conn = format_connection_label(state);
+        format!("{conn}\n{track}")
     }
 }
 
@@ -301,11 +333,9 @@ impl ksni::Tray for AmsLyricsTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        let conn = format_connection_label(&self.state);
-        let track = format_now_playing_label(&self.state);
         ksni::ToolTip {
             title: "Apple Music Lyrics".to_string(),
-            description: format!("{conn}\n{track}"),
+            description: format_tray_tooltip_description(&self.state),
             ..Default::default()
         }
     }
@@ -557,6 +587,25 @@ mod tests {
             "iPhone Disconnected (Daemon Running)"
         );
 
+        // Disconnected with last_error surfaces cleanly on status line and tooltip.
+        st.last_error = "Failed to subscribe to AMS Entity Update: Not connected".to_string();
+        assert_eq!(
+            format_connection_label(&st),
+            "iPhone Disconnected — Failed to subscribe to AMS Entity Update: Not connected"
+        );
+        let tip = format_tray_tooltip_description(&st);
+        assert!(tip.contains("iPhone Disconnected (Daemon Running)"));
+        assert!(tip.contains("Error: Failed to subscribe to AMS Entity Update: Not connected"));
+
+        // Very long errors truncate cleanly by character count on the menu line while tooltip stays full.
+        st.last_error = "Failed to subscribe to AMS Entity Update: Not connected (try restarting the bluetooth service if stuck)".to_string();
+        let label = format_connection_label(&st);
+        assert!(label.starts_with("iPhone Disconnected — "));
+        assert!(label.ends_with('…'));
+        assert!(format_tray_tooltip_description(&st)
+            .contains("(try restarting the bluetooth service if stuck)"));
+
+        // Once connected, last_error is not shown on the connection status line.
         st.ble_connected = true;
         st.device_name = "hans的iPhone".to_string();
         st.ios_player_name = "Music".to_string();
@@ -564,6 +613,7 @@ mod tests {
             format_connection_label(&st),
             "Connected: hans的iPhone (Music)"
         );
+        st.last_error.clear();
 
         st.ios_player_name = "Bilibili".to_string();
         st.filtered_reason = "Video app filtered: Bilibili".to_string();

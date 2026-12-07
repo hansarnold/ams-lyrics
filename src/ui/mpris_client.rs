@@ -39,6 +39,7 @@ pub struct PlaybackSnapshot {
     pub ios_player_name: String,
     pub filtered_reason: String,
     pub last_event_age_secs: i64,
+    pub last_error: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -63,6 +64,7 @@ impl Default for PlaybackSnapshot {
             ios_player_name: String::new(),
             filtered_reason: String::new(),
             last_event_age_secs: -1,
+            last_error: String::new(),
             title: String::new(),
             artist: String::new(),
             album: String::new(),
@@ -252,6 +254,7 @@ struct DaemonStatus {
     ios_player_name: String,
     filtered_reason: String,
     last_event_age_secs: i64,
+    last_error: String,
 }
 
 fn parse_daemon_status(map: &HashMap<String, OwnedValue>) -> DaemonStatus {
@@ -262,6 +265,7 @@ fn parse_daemon_status(map: &HashMap<String, OwnedValue>) -> DaemonStatus {
         ios_player_name: extract_string(map, "player_name").unwrap_or_default(),
         filtered_reason: extract_string(map, "filtered_reason").unwrap_or_default(),
         last_event_age_secs: extract_i64(map, "last_event_age_secs").unwrap_or(-1),
+        last_error: extract_string(map, "last_error").unwrap_or_default(),
     }
 }
 
@@ -281,6 +285,7 @@ fn apply_daemon_status(
         snap.ios_player_name.clone(),
         snap.filtered_reason.clone(),
         snap.last_event_age_secs,
+        snap.last_error.clone(),
     );
 
     if let Some(status) = polled {
@@ -291,6 +296,7 @@ fn apply_daemon_status(
         snap.ios_player_name.clone_from(&status.ios_player_name);
         snap.filtered_reason.clone_from(&status.filtered_reason);
         snap.last_event_age_secs = status.last_event_age_secs;
+        snap.last_error.clone_from(&status.last_error);
     } else if active_bus == Some(MPRIS_BUS_NAME) {
         // Legacy ams-mpris without io.github.hansarnold.AmsMpris interface.
         snap.daemon_running = true;
@@ -300,6 +306,7 @@ fn apply_daemon_status(
         snap.ios_player_name.clear();
         snap.filtered_reason.clear();
         snap.last_event_age_secs = -1;
+        snap.last_error.clear();
     } else {
         snap.daemon_running = false;
         snap.ble_connected = false;
@@ -308,6 +315,7 @@ fn apply_daemon_status(
         snap.ios_player_name.clear();
         snap.filtered_reason.clear();
         snap.last_event_age_secs = -1;
+        snap.last_error.clear();
     }
 
     prev != (
@@ -318,6 +326,7 @@ fn apply_daemon_status(
         snap.ios_player_name.clone(),
         snap.filtered_reason.clone(),
         snap.last_event_age_secs,
+        snap.last_error.clone(),
     )
 }
 
@@ -1233,6 +1242,8 @@ mod tests {
         assert_eq!(parsed.ios_player_name, "Music");
         assert!(parsed.filtered_reason.is_empty());
         assert_eq!(parsed.last_event_age_secs, 12);
+        // Older daemons omitting last_error gracefully default to empty string.
+        assert!(parsed.last_error.is_empty());
 
         let mut snap = PlaybackSnapshot::default();
         assert!(apply_daemon_status(
@@ -1244,6 +1255,7 @@ mod tests {
         assert!(snap.ble_connected);
         assert_eq!(snap.device_name, "hans的iPhone");
         assert_eq!(snap.last_event_age_secs, 12);
+        assert!(snap.last_error.is_empty());
 
         // Identical update reports no change.
         assert!(!apply_daemon_status(
@@ -1252,6 +1264,31 @@ mod tests {
             Some(MPRIS_BUS_NAME)
         ));
 
+        // Disconnected status carrying last_error propagates and triggers change detection.
+        map.insert("ble_connected".to_string(), OwnedValue::from(false));
+        map.insert(
+            "last_error".to_string(),
+            OwnedValue::try_from(zbus::zvariant::Value::from(
+                "Failed to subscribe to AMS Entity Update: Not connected",
+            ))
+            .unwrap(),
+        );
+        let parsed_err = parse_daemon_status(&map);
+        assert_eq!(
+            parsed_err.last_error,
+            "Failed to subscribe to AMS Entity Update: Not connected"
+        );
+        assert!(apply_daemon_status(
+            &mut snap,
+            Some(&parsed_err),
+            Some(MPRIS_BUS_NAME)
+        ));
+        assert!(!snap.ble_connected);
+        assert_eq!(
+            snap.last_error,
+            "Failed to subscribe to AMS Entity Update: Not connected"
+        );
+
         // Legacy ams-mpris (no status interface, but MPRIS bus active & playing): degrades gracefully.
         snap.playing = true;
         assert!(apply_daemon_status(&mut snap, None, Some(MPRIS_BUS_NAME)));
@@ -1259,6 +1296,7 @@ mod tests {
         assert!(snap.ble_connected);
         assert!(snap.device_name.is_empty());
         assert_eq!(snap.last_event_age_secs, -1);
+        assert!(snap.last_error.is_empty());
 
         // Daemon completely gone -> offline.
         assert!(apply_daemon_status(&mut snap, None, None));

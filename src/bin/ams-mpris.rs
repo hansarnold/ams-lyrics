@@ -77,6 +77,7 @@ struct DaemonStatus {
     position_ms: i64,
     duration_ms: i64,
     last_event_age_secs: i64,
+    last_error: String,
 }
 
 impl DaemonStatus {
@@ -96,6 +97,7 @@ impl DaemonStatus {
             position_ms: get_i64(map, "position_ms", 0),
             duration_ms: get_i64(map, "duration_ms", 0),
             last_event_age_secs: get_i64(map, "last_event_age_secs", -1),
+            last_error: get_string(map, "last_error"),
         }
     }
 
@@ -128,6 +130,10 @@ impl DaemonStatus {
             }
         } else {
             let _ = writeln!(out, "BLE:       disconnected");
+        }
+
+        if !self.last_error.is_empty() {
+            let _ = writeln!(out, "Error:     {}", self.last_error);
         }
 
         if !self.player_name.is_empty() {
@@ -197,7 +203,8 @@ impl DaemonStatus {
                 "  \"album\": \"{}\",\n",
                 "  \"position_ms\": {},\n",
                 "  \"duration_ms\": {},\n",
-                "  \"last_event_age_secs\": {}\n",
+                "  \"last_event_age_secs\": {},\n",
+                "  \"last_error\": \"{}\"\n",
                 "}}"
             ),
             self.ble_connected,
@@ -214,6 +221,7 @@ impl DaemonStatus {
             self.position_ms,
             self.duration_ms,
             self.last_event_age_secs,
+            escape_json_string(&self.last_error),
         )
     }
 }
@@ -429,6 +437,7 @@ mod tests {
             position_ms: 83_000,
             duration_ms: 225_000,
             last_event_age_secs: 2,
+            last_error: String::new(),
         };
 
         let json = status.format_json();
@@ -447,7 +456,8 @@ mod tests {
         assert!(json.contains("\"album\": \"MICHAEL\","));
         assert!(json.contains("\"position_ms\": 83000,"));
         assert!(json.contains("\"duration_ms\": 225000,"));
-        assert!(json.contains("\"last_event_age_secs\": 2\n}"));
+        assert!(json.contains("\"last_event_age_secs\": 2,"));
+        assert!(json.contains("\"last_error\": \"\"\n}"));
     }
 
     #[test]
@@ -467,17 +477,19 @@ mod tests {
             position_ms: 0,
             duration_ms: 0,
             last_event_age_secs: -1,
+            last_error: "Failed to subscribe: \"Not connected\"".to_string(),
         };
 
         let json = status.format_json();
         assert!(json.contains("\"ble_connected\": false,"));
         assert!(json.contains("\"advertising\": false,"));
-        assert!(json.contains("\"last_event_age_secs\": -1\n}"));
+        assert!(json.contains("\"last_event_age_secs\": -1,"));
+        assert!(json.contains(r#""last_error": "Failed to subscribe: \"Not connected\"""#));
     }
 
     #[test]
     fn test_format_status_human() {
-        let status = DaemonStatus {
+        let mut status = DaemonStatus {
             ble_connected: true,
             device_name: "hans的iPhone".to_string(),
             device_address: "AA:BB:CC:DD:EE:FF".to_string(),
@@ -492,6 +504,7 @@ mod tests {
             position_ms: 83_000,
             duration_ms: 225_000,
             last_event_age_secs: 2,
+            last_error: String::new(),
         };
         let text = status.format_human();
         assert!(text.contains("ams-mpris: running"));
@@ -500,5 +513,14 @@ mod tests {
         assert!(text.contains("Playing (01:23 / 03:45)"));
         assert!(text.contains("DOWN BY LAW — Killer Mike"));
         assert!(text.contains("2s ago"));
+        assert!(!text.contains("Error:"));
+
+        status.ble_connected = false;
+        status.last_error = "Failed to subscribe to AMS Entity Update: Not connected".to_string();
+        let err_text = status.format_human();
+        assert!(err_text.contains("BLE:       disconnected"));
+        assert!(
+            err_text.contains("Error:     Failed to subscribe to AMS Entity Update: Not connected")
+        );
     }
 }
