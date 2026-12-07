@@ -1,6 +1,6 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bluer::adv::Advertisement;
@@ -23,6 +23,9 @@ use crate::ams::{
     SUBSCRIBE_TRACK_CMD,
 };
 use crate::state::{MediaState, StateChange};
+
+/// Cooldown applied to a BLE device address after an AMS session fails (e.g. stale BlueZ RPA).
+const FAILED_DEVICE_COOLDOWN: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct BleConfig {
@@ -193,6 +196,7 @@ pub async fn run_ble_loop(
     };
 
     let mut poll_tick = interval(Duration::from_secs(2));
+    let mut failed_cooldowns: HashMap<Address, Instant> = HashMap::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -200,21 +204,25 @@ pub async fn run_ble_loop(
             break;
         }
 
+        // Prune expired device failure cooldowns.
+        let now = Instant::now();
+        failed_cooldowns.retain(|_, until| *until > now);
+
         // Drain any stale remote commands while disconnected.
         while cmd_rx.try_recv().is_ok() {}
 
-        match find_connected_ams_device(&adapter, cfg.target_device).await {
+        match find_connected_ams_device(&adapter, cfg.target_device, &failed_cooldowns).await {
             Ok(Some((device, chars))) => {
+                let dev_addr = device.address();
                 let dev_name = device
                     .name()
                     .await
                     .ok()
                     .flatten()
-                    .unwrap_or_else(|| device.address().to_string());
+                    .unwrap_or_else(|| dev_addr.to_string());
                 info!(
                     "Attached to Apple Media Service on '{}' ({})",
-                    dev_name,
-                    device.address()
+                    dev_name, dev_addr
                 );
 
                 {
@@ -222,7 +230,7 @@ pub async fn run_ble_loop(
                     st.connected_device = Some(dev_name.clone());
                 }
 
-                if let Err(err) = run_ams_session(AmsSessionContext {
+                let session_failed = match run_ams_session(AmsSessionContext {
                     device: &device,
                     dev_name: &dev_name,
                     chars,
@@ -234,10 +242,22 @@ pub async fn run_ble_loop(
                 })
                 .await
                 {
-                    warn!("AMS session on '{}' ended with error: {err:#}", dev_name);
-                } else {
-                    info!("AMS session on '{}' disconnected cleanly", dev_name);
-                }
+                    Ok(()) => {
+                        info!("AMS session on '{}' disconnected cleanly", dev_name);
+                        failed_cooldowns.remove(&dev_addr);
+                        false
+                    }
+                    Err(err) => {
+                        warn!(
+                            "AMS session on '{}' ({}) ended with error: {err:#}; cooling down for {}s",
+                            dev_name,
+                            dev_addr,
+                            FAILED_DEVICE_COOLDOWN.as_secs()
+                        );
+                        failed_cooldowns.insert(dev_addr, Instant::now() + FAILED_DEVICE_COOLDOWN);
+                        true
+                    }
+                };
 
                 let change = {
                     let mut st = state.write().await;
@@ -245,6 +265,12 @@ pub async fn run_ble_loop(
                 };
                 if change.any() {
                     let _ = state_tx.send(change);
+                }
+
+                // Immediately re-scan so another live AMS device (e.g. newly bonded iPhone
+                // identity address after an RPA swap) is picked up without waiting for poll_tick.
+                if session_failed {
+                    continue;
                 }
             }
             Ok(None) => {}
@@ -266,17 +292,37 @@ pub async fn run_ble_loop(
     Ok(())
 }
 
+fn is_in_cooldown(cooldowns: &HashMap<Address, Instant>, addr: Address, now: Instant) -> bool {
+    cooldowns.get(&addr).is_some_and(|&until| now < until)
+}
+
+fn sort_device_candidates<T>(candidates: &mut [(bool, bool, Address, T)]) {
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+}
+
 async fn find_connected_ams_device(
     adapter: &Adapter,
     target_device: Option<Address>,
+    failed_cooldowns: &HashMap<Address, Instant>,
 ) -> Result<Option<(Device, AmsCharacteristics)>> {
     let addrs = adapter.device_addresses().await?;
+    let now = Instant::now();
+    let mut candidates: Vec<(bool, bool, Address, Device)> = Vec::new();
 
     for addr in addrs {
         if let Some(target) = target_device {
             if addr != target {
                 continue;
             }
+        }
+
+        if is_in_cooldown(failed_cooldowns, addr, now) {
+            debug!("Skipping device {addr} (in failure cooldown)");
+            continue;
         }
 
         let Ok(device) = adapter.device(addr) else {
@@ -287,6 +333,15 @@ async fn find_connected_ams_device(
             continue;
         }
 
+        let paired = device.is_paired().await.unwrap_or(false);
+        let trusted = device.is_trusted().await.unwrap_or(false);
+        candidates.push((paired, trusted, addr, device));
+    }
+
+    sort_device_candidates(&mut candidates);
+
+    for (paired, trusted, addr, device) in candidates {
+        debug!("Checking connected BLE candidate {addr} (paired={paired}, trusted={trusted})");
         // Wait briefly for GATT services to finish resolving right after connect.
         if !wait_services_resolved(&device, Duration::from_secs(6)).await {
             debug!("Device {addr} connected, but GATT services not resolved yet");
@@ -564,7 +619,7 @@ async fn handle_entity_update(
         let summary = if change.any() {
             Some(format!(
                 "[{}] {} - {} ({}) | {}",
-                st.playback_status.as_str(),
+                st.effective_playback_status().as_str(),
                 if st.artist.is_empty() {
                     "?"
                 } else {
@@ -585,5 +640,52 @@ async fn handle_entity_update(
     }
     if change.any() {
         let _ = state_tx.send(change);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_failed_device_cooldown_expiry() {
+        let addr_a = Address::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let addr_b = Address::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        let now = Instant::now();
+        let mut cooldowns = HashMap::new();
+        cooldowns.insert(addr_a, now + FAILED_DEVICE_COOLDOWN);
+
+        assert!(is_in_cooldown(&cooldowns, addr_a, now));
+        assert!(is_in_cooldown(
+            &cooldowns,
+            addr_a,
+            now + Duration::from_secs(5)
+        ));
+        assert!(!is_in_cooldown(
+            &cooldowns,
+            addr_a,
+            now + FAILED_DEVICE_COOLDOWN
+        ));
+        assert!(!is_in_cooldown(&cooldowns, addr_b, now));
+    }
+
+    #[test]
+    fn test_sort_device_candidates_prioritizes_paired_and_trusted() {
+        let rpa = Address::new([0x01, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let trusted_only = Address::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        let paired_only = Address::new([0x03, 0x00, 0x00, 0x00, 0x00, 0x03]);
+        let bonded = Address::new([0x04, 0x00, 0x00, 0x00, 0x00, 0x04]);
+
+        let mut candidates = vec![
+            (false, false, rpa, "rpa"),
+            (false, true, trusted_only, "trusted_only"),
+            (true, false, paired_only, "paired_only"),
+            (true, true, bonded, "bonded"),
+        ];
+
+        sort_device_candidates(&mut candidates);
+
+        let order: Vec<&str> = candidates.into_iter().map(|c| c.3).collect();
+        assert_eq!(order, vec!["bonded", "paired_only", "trusted_only", "rpa"]);
     }
 }

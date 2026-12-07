@@ -111,7 +111,12 @@ impl PlayerInterface {
 
     #[zbus(property)]
     async fn playback_status(&self) -> String {
-        self.state.read().await.playback_status.as_str().to_string()
+        self.state
+            .read()
+            .await
+            .effective_playback_status()
+            .as_str()
+            .to_string()
     }
 
     #[zbus(property)]
@@ -132,7 +137,12 @@ impl PlayerInterface {
 
     #[zbus(property(emits_changed_signal = "false"))]
     async fn position(&self) -> i64 {
-        self.state.read().await.current_position_us()
+        let st = self.state.read().await;
+        if st.is_content_ignored() {
+            0
+        } else {
+            st.current_position_us()
+        }
     }
 
     #[zbus(property)]
@@ -177,6 +187,10 @@ impl PlayerInterface {
 }
 
 fn build_metadata_map(st: &MediaState) -> HashMap<String, OwnedValue> {
+    if st.is_content_ignored() {
+        return HashMap::new();
+    }
+
     let mut map: HashMap<String, OwnedValue> = HashMap::new();
 
     if let Ok(path) = OwnedObjectPath::try_from(st.track_object_path()) {
@@ -291,4 +305,58 @@ pub async fn run_mpris_server(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ams::{EntityId, PlayerAttribute, TrackAttribute};
+    use std::time::Instant;
+
+    #[test]
+    fn test_build_metadata_map_empty_when_video_app_ignored() {
+        let t0 = Instant::now();
+        let mut st = MediaState::default();
+        st.apply_attribute_at(
+            EntityId::Player as u8,
+            PlayerAttribute::Name as u8,
+            "Music",
+            t0,
+        );
+        st.apply_attribute_at(
+            EntityId::Track as u8,
+            TrackAttribute::Title as u8,
+            "Imagine",
+            t0,
+        );
+        st.apply_attribute_at(
+            EntityId::Track as u8,
+            TrackAttribute::Artist as u8,
+            "John Lennon",
+            t0,
+        );
+        let map = build_metadata_map(&st);
+        assert!(map.contains_key("xesam:title"));
+        assert!(map.contains_key("xesam:artist"));
+
+        // Switching to YouTube suppresses all metadata.
+        st.apply_attribute_at(
+            EntityId::Player as u8,
+            PlayerAttribute::Name as u8,
+            "YouTube",
+            t0,
+        );
+        assert!(build_metadata_map(&st).is_empty());
+
+        // Switching back to Apple Music restores metadata.
+        st.apply_attribute_at(
+            EntityId::Player as u8,
+            PlayerAttribute::Name as u8,
+            "Apple Music",
+            t0,
+        );
+        let restored = build_metadata_map(&st);
+        assert!(restored.contains_key("xesam:title"));
+        assert!(restored.contains_key("xesam:artist"));
+    }
 }

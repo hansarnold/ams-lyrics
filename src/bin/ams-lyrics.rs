@@ -21,9 +21,13 @@ use tracing_subscriber::EnvFilter;
     about = "Apple Music-style floating scrolling desktop lyrics overlay for MPRIS2 (ams-mpris)"
 )]
 struct Cli {
-    /// Preferred MPRIS2 player name (default: auto-prefers `iphone_ams`).
+    /// Preferred MPRIS2 player name (default: strictly `iphone_ams` unless `--any-player` is set).
     #[arg(long)]
     player: Option<String>,
+
+    /// Allow attaching to other desktop MPRIS2 music players (excludes web browsers unless named via `--player`).
+    #[arg(long)]
+    any_player: bool,
 
     /// Start in compact 2-line subtitle bar mode.
     #[arg(long)]
@@ -208,6 +212,7 @@ fn main() -> Result<()> {
     };
 
     let preferred_player = cli.player;
+    let allow_any_player = cli.any_player;
     let start_compact = cli.compact;
     let start_bare = cli.bare;
     let snap_for_ui = Arc::clone(&snapshot);
@@ -231,7 +236,13 @@ fn main() -> Result<()> {
             }
 
             if let Some(rx) = cmd_rx_opt.take() {
-                spawn_backend(preferred_player, Arc::clone(&snapshot), rx, repaint_cb);
+                spawn_backend(
+                    preferred_player,
+                    allow_any_player,
+                    Arc::clone(&snapshot),
+                    rx,
+                    repaint_cb,
+                );
             }
 
             let ctrl_rx = control_rx_opt

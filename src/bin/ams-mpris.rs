@@ -40,6 +40,10 @@ struct Cli {
     /// Disable MPRIS2 D-Bus server (BLE AMS terminal monitor mode only).
     #[arg(long)]
     no_mpris: bool,
+
+    /// Expose all iPhone media apps (disable default filtering of video/browser apps).
+    #[arg(long)]
+    all_apps: bool,
 }
 
 #[tokio::main]
@@ -52,7 +56,9 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    let state = Arc::new(RwLock::new(MediaState::default()));
+    let state = Arc::new(RwLock::new(MediaState::with_ignore_video_apps(
+        !cli.all_apps,
+    )));
     let (state_tx, state_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

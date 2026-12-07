@@ -96,6 +96,7 @@ pub enum UiCommand {
 
 pub fn spawn_backend(
     preferred_player: Option<String>,
+    allow_any_player: bool,
     snapshot: Arc<RwLock<PlaybackSnapshot>>,
     cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
@@ -109,6 +110,7 @@ pub fn spawn_backend(
                 .expect("Failed to create tokio runtime");
             rt.block_on(run_backend_loop(
                 preferred_player,
+                allow_any_player,
                 snapshot,
                 cmd_rx,
                 repaint_cb,
@@ -204,8 +206,22 @@ fn apply_polled_snapshot(
     snap.rate = polled.rate;
 }
 
+fn clear_disconnected_snapshot(snap: &mut PlaybackSnapshot) {
+    snap.connected = false;
+    snap.playing = false;
+    snap.player_bus.clear();
+    snap.title.clear();
+    snap.artist.clear();
+    snap.album.clear();
+    snap.duration_ms = 0;
+    snap.anchor_position_ms = 0;
+    snap.anchor_instant = Instant::now();
+    snap.lyrics = LyricsLoadState::Idle;
+}
+
 async fn run_backend_loop(
     preferred_player: Option<String>,
+    allow_any_player: bool,
     snapshot: Arc<RwLock<PlaybackSnapshot>>,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
@@ -235,7 +251,7 @@ async fn run_backend_loop(
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let target_bus = pick_mpris_bus(&conn, preferred_player.as_deref()).await;
+                let target_bus = pick_mpris_bus(&conn, preferred_player.as_deref(), allow_any_player).await;
                 if target_bus != active_bus {
                     if let Some(ref b) = target_bus {
                         info!("Attached lyrics overlay to MPRIS2 player: {b}");
@@ -249,11 +265,10 @@ async fn run_backend_loop(
                     if pending_fetch.take().is_some() {
                         fetch_ctx.fetch_gen.fetch_add(1, Ordering::AcqRel);
                     }
+                    last_track_key.clear();
                     let mut snap = snapshot.write().unwrap();
                     if snap.connected {
-                        snap.connected = false;
-                        snap.playing = false;
-                        snap.player_bus.clear();
+                        clear_disconnected_snapshot(&mut snap);
                         repaint_cb();
                     }
                     continue;
@@ -397,18 +412,59 @@ async fn run_backend_loop(
                         repaint_cb();
                     }
                     UiCommand::RefreshLyrics => {
+                        info!("Manual refresh requested: resetting MPRIS2 session and lyrics");
+                        let _ = active_bus.take();
+                        last_track_key.clear();
                         pending_fetch = None;
-                        let query = {
-                            let mut snap = snapshot.write().unwrap();
-                            if snap.current_query().is_valid() {
-                                snap.lyrics = LyricsLoadState::Loading;
-                                Some(snap.current_query())
-                            } else {
-                                None
+                        fetch_ctx.fetch_gen.fetch_add(1, Ordering::AcqRel);
+
+                        active_bus = pick_mpris_bus(
+                            &conn,
+                            preferred_player.as_deref(),
+                            allow_any_player,
+                        )
+                        .await;
+
+                        if let Some(bus) = active_bus.as_deref() {
+                            match poll_player(&conn, bus).await {
+                                Ok(polled) => {
+                                    let new_query = polled.to_query();
+                                    let should_fetch = !polled.stopped && new_query.is_valid();
+                                    {
+                                        let mut snap = snapshot.write().unwrap();
+                                        apply_polled_snapshot(&mut snap, bus, &polled, true);
+                                        if should_fetch {
+                                            last_track_key = new_query.identity_key();
+                                            snap.user_offset_ms = fetch_ctx
+                                                .cache
+                                                .lock()
+                                                .unwrap()
+                                                .get_offset_ms(&new_query);
+                                            snap.lyrics = LyricsLoadState::Loading;
+                                        } else {
+                                            snap.lyrics = LyricsLoadState::Idle;
+                                        }
+                                    }
+                                    if should_fetch {
+                                        trigger_lyrics_fetch(new_query, true, fetch_ctx.clone());
+                                    }
+                                    repaint_cb();
+                                }
+                                Err(err) => {
+                                    debug!("Refresh failed polling MPRIS player '{bus}': {err}");
+                                    active_bus = None;
+                                    {
+                                        let mut snap = snapshot.write().unwrap();
+                                        clear_disconnected_snapshot(&mut snap);
+                                    }
+                                    repaint_cb();
+                                }
                             }
-                        };
-                        if let Some(q) = query {
-                            trigger_lyrics_fetch(q, true, fetch_ctx.clone());
+                        } else {
+                            {
+                                let mut snap = snapshot.write().unwrap();
+                                clear_disconnected_snapshot(&mut snap);
+                            }
                             repaint_cb();
                         }
                     }
@@ -462,6 +518,7 @@ struct PolledPlayer {
     album: String,
     duration_ms: i64,
     playing: bool,
+    stopped: bool,
     rate: f64,
     position_ms: i64,
 }
@@ -477,7 +534,75 @@ impl PolledPlayer {
     }
 }
 
-async fn pick_mpris_bus(conn: &Connection, preferred: Option<&str>) -> Option<String> {
+const EXCLUDED_BROWSER_BUS_KEYWORDS: &[&str] = &[
+    "chromium",
+    "chrome",
+    "firefox",
+    "edge",
+    "brave",
+    "vivaldi",
+    "opera",
+    "zen",
+    "mozilla",
+    "plasma-browser-integration",
+];
+
+/// Returns `true` if the MPRIS2 bus name belongs to a desktop web browser.
+pub fn is_browser_mpris_bus(bus_name: &str) -> bool {
+    let suffix = bus_name
+        .strip_prefix("org.mpris.MediaPlayer2.")
+        .unwrap_or(bus_name)
+        .to_ascii_lowercase();
+    EXCLUDED_BROWSER_BUS_KEYWORDS
+        .iter()
+        .any(|kw| suffix.contains(kw))
+}
+
+fn candidate_mpris_buses(
+    mpris_names: &[String],
+    preferred: Option<&str>,
+    allow_any_player: bool,
+) -> Vec<String> {
+    if let Some(pref) = preferred {
+        let full = if pref.starts_with("org.mpris.MediaPlayer2.") {
+            pref.to_string()
+        } else {
+            format!("org.mpris.MediaPlayer2.{pref}")
+        };
+        if let Some(exact) = mpris_names.iter().find(|n| *n == &full) {
+            return vec![exact.clone()];
+        }
+        let instance_prefix = format!("{full}.");
+        if let Some(prefixed) = mpris_names.iter().find(|n| n.starts_with(&instance_prefix)) {
+            return vec![prefixed.clone()];
+        }
+        return Vec::new();
+    }
+
+    // Strict default: only attach to our iPhone AMS bridge so desktop browsers/apps
+    // can never hijack the lyrics overlay.
+    if !allow_any_player {
+        return mpris_names
+            .iter()
+            .find(|n| n.as_str() == MPRIS_BUS_NAME)
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+
+    // Even with --any-player, exclude browser MPRIS2 buses unless explicitly named via --player.
+    mpris_names
+        .iter()
+        .filter(|n| !is_browser_mpris_bus(n))
+        .cloned()
+        .collect()
+}
+
+async fn pick_mpris_bus(
+    conn: &Connection,
+    preferred: Option<&str>,
+    allow_any_player: bool,
+) -> Option<String> {
     let dbus_proxy = Proxy::new(
         conn,
         "org.freedesktop.DBus",
@@ -493,20 +618,13 @@ async fn pick_mpris_bus(conn: &Connection, preferred: Option<&str>) -> Option<St
         .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
         .collect();
 
-    if let Some(pref) = preferred {
-        let full = if pref.starts_with("org.mpris.MediaPlayer2.") {
-            pref.to_string()
-        } else {
-            format!("org.mpris.MediaPlayer2.{pref}")
-        };
-        if mpris_names.iter().any(|n| n == &full) {
-            return Some(full);
-        }
-        return None;
+    let candidates = candidate_mpris_buses(&mpris_names, preferred, allow_any_player);
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
     }
 
     // Prefer our iPhone AMS bridge whenever it is present and has a track or is active.
-    if mpris_names.iter().any(|n| n == MPRIS_BUS_NAME) {
+    if candidates.iter().any(|n| n == MPRIS_BUS_NAME) {
         if let Ok(polled) = poll_player(conn, MPRIS_BUS_NAME).await {
             if polled.playing || !polled.title.is_empty() {
                 return Some(MPRIS_BUS_NAME.to_string());
@@ -514,8 +632,11 @@ async fn pick_mpris_bus(conn: &Connection, preferred: Option<&str>) -> Option<St
         }
     }
 
-    // Otherwise prefer any actively playing MPRIS player.
-    for bus in &mpris_names {
+    // Otherwise prefer any actively playing non-browser MPRIS player.
+    for bus in &candidates {
+        if bus == MPRIS_BUS_NAME {
+            continue;
+        }
         if let Ok(polled) = poll_player(conn, bus).await {
             if polled.playing {
                 return Some(bus.clone());
@@ -524,10 +645,10 @@ async fn pick_mpris_bus(conn: &Connection, preferred: Option<&str>) -> Option<St
     }
 
     // Fallback to iphone_ams even if currently stopped, else first available player.
-    if mpris_names.iter().any(|n| n == MPRIS_BUS_NAME) {
+    if candidates.iter().any(|n| n == MPRIS_BUS_NAME) {
         return Some(MPRIS_BUS_NAME.to_string());
     }
-    mpris_names.into_iter().next()
+    candidates.into_iter().next()
 }
 
 async fn poll_player(conn: &Connection, bus: &str) -> zbus::Result<PolledPlayer> {
@@ -559,6 +680,7 @@ async fn poll_player(conn: &Connection, bus: &str) -> zbus::Result<PolledPlayer>
         album,
         duration_ms: (duration_us / 1000).max(0),
         playing: status == "Playing",
+        stopped: status == "Stopped",
         rate: if rate > 0.0 { rate } else { 1.0 },
         position_ms: (position_us / 1000).max(0),
     })
@@ -761,5 +883,96 @@ mod tests {
             duration_secs: 241.0,
         };
         assert!(!pending.update(jittered, t_late));
+    }
+
+    #[test]
+    fn test_is_browser_mpris_bus() {
+        for browser in [
+            "org.mpris.MediaPlayer2.chromium.instance1234",
+            "org.mpris.MediaPlayer2.chrome.instance99",
+            "org.mpris.MediaPlayer2.firefox.instance_1_23",
+            "org.mpris.MediaPlayer2.edge.instance1",
+            "org.mpris.MediaPlayer2.brave.instance2",
+            "org.mpris.MediaPlayer2.vivaldi.instance3",
+            "org.mpris.MediaPlayer2.opera.instance4",
+            "org.mpris.MediaPlayer2.zen.instance5",
+            "org.mpris.MediaPlayer2.mozilla.firefox",
+            "org.mpris.MediaPlayer2.plasma-browser-integration",
+        ] {
+            assert!(
+                is_browser_mpris_bus(browser),
+                "expected browser bus '{browser}' to be excluded"
+            );
+        }
+
+        for music_player in [
+            "org.mpris.MediaPlayer2.iphone_ams",
+            "org.mpris.MediaPlayer2.spotify",
+            "org.mpris.MediaPlayer2.rhythmbox",
+            "org.mpris.MediaPlayer2.strawberry",
+            "org.mpris.MediaPlayer2.elisa",
+            "org.mpris.MediaPlayer2.ncspot",
+            "org.mpris.MediaPlayer2.mpv",
+        ] {
+            assert!(
+                !is_browser_mpris_bus(music_player),
+                "expected music player bus '{music_player}' not to be treated as a browser"
+            );
+        }
+    }
+
+    #[test]
+    fn test_candidate_mpris_buses_strict_default_and_any_player() {
+        let buses = vec![
+            "org.mpris.MediaPlayer2.chromium.instance123".to_string(),
+            "org.mpris.MediaPlayer2.firefox.instance_1_2".to_string(),
+            "org.mpris.MediaPlayer2.spotify".to_string(),
+            "org.mpris.MediaPlayer2.iphone_ams".to_string(),
+        ];
+
+        // Default strict mode: ONLY iphone_ams is ever selected.
+        assert_eq!(
+            candidate_mpris_buses(&buses, None, false),
+            vec!["org.mpris.MediaPlayer2.iphone_ams".to_string()]
+        );
+
+        // Default strict mode when iphone_ams is absent: never falls back to browser or Spotify.
+        let without_ams = vec![
+            "org.mpris.MediaPlayer2.chromium.instance123".to_string(),
+            "org.mpris.MediaPlayer2.spotify".to_string(),
+        ];
+        assert!(candidate_mpris_buses(&without_ams, None, false).is_empty());
+
+        // --any-player allows non-browser music players, still excluding browsers.
+        assert_eq!(
+            candidate_mpris_buses(&buses, None, true),
+            vec![
+                "org.mpris.MediaPlayer2.spotify".to_string(),
+                "org.mpris.MediaPlayer2.iphone_ams".to_string(),
+            ]
+        );
+        assert_eq!(
+            candidate_mpris_buses(&without_ams, None, true),
+            vec!["org.mpris.MediaPlayer2.spotify".to_string()]
+        );
+
+        // Explicit --player <NAME> overrides both strict default and browser exclusion.
+        assert_eq!(
+            candidate_mpris_buses(&buses, Some("spotify"), false),
+            vec!["org.mpris.MediaPlayer2.spotify".to_string()]
+        );
+        assert_eq!(
+            candidate_mpris_buses(&buses, Some("chromium"), false),
+            vec!["org.mpris.MediaPlayer2.chromium.instance123".to_string()]
+        );
+        assert_eq!(
+            candidate_mpris_buses(
+                &buses,
+                Some("org.mpris.MediaPlayer2.firefox.instance_1_2"),
+                false
+            ),
+            vec!["org.mpris.MediaPlayer2.firefox.instance_1_2".to_string()]
+        );
+        assert!(candidate_mpris_buses(&buses, Some("missing_player"), true).is_empty());
     }
 }

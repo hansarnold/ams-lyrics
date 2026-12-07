@@ -14,7 +14,7 @@ It consists of two decoupled binaries:
 - **Zero iPhone app**: Uses iOS's built-in Apple Media Service; works with screen locked and never gets killed by iOS background limits.
 - **Keeps AirPods audio on iPhone**: Advertises as a BLE peripheral accessory rather than a Classic A2DP Bluetooth speaker.
 - **Truncated string recovery**: Automatically fetches full UTF-8 titles/artists via AMS `Entity Attribute` when truncated by BLE MTU.
-- **Reverse media controls & auto-reconnect**: Desktop media keys and the lyrics HUD control Play/Pause/Next/Previous on your iPhone.
+- **Reverse media controls & auto-reconnect**: Desktop media keys and the lyrics HUD control Play/Pause/Next/Previous on your iPhone, with automatic paired-device failover and video/browser app filtering (opt out via `--all-apps`).
 
 ### Apple Music-Style Floating Lyrics (`ams-lyrics`)
 - **Frosted glass card & bare floating text modes**: Translucent obsidian card with subtle per-track mood tint and 1px specular border, or fully transparent floating typography over any app.
@@ -69,7 +69,8 @@ In a second terminal (or from your desktop application menu after installing):
 Optional CLI flags:
 - `--compact`: Start in 2-line floating subtitle bar mode
 - `--bare`: Start in fully transparent floating-text mode (no card backdrop)
-- `--player <NAME>`: Pin to a specific MPRIS2 player (defaults to preferring `iphone_ams`)
+- `--player <NAME>`: Pin to a specific MPRIS2 player (by default, `ams-lyrics` strictly attaches to `iphone_ams` so desktop browser tabs cannot hijack the overlay)
+- `--any-player`: Allow attaching to other desktop MPRIS2 music players when `iphone_ams` is unavailable (web browsers remain excluded unless explicitly named via `--player`)
 - `--toggle-lock`: Toggle click-through lock on a running `ams-lyrics` instance (via Session D-Bus, with `SIGUSR1` fallback)
 - `--quit`: Cleanly close a running `ams-lyrics` instance (via Session D-Bus, with `SIGTERM` fallback)
 
@@ -235,6 +236,7 @@ systemctl --user enable --now ams-lyrics.service
 --auto-pair         Register an auto-confirming BlueZ pairing agent
 --no-advertise      Disable BLE peripheral advertising (attach to already-connected devices only)
 --no-mpris          Disable MPRIS2 D-Bus server (terminal monitor mode only)
+--all-apps          Expose all iPhone media apps (disable default filtering of video/browser apps)
 ```
 
 ## License
