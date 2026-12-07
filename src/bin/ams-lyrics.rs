@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use ams_mpris::lyrics::cache::LyricsCache;
 use ams_mpris::ui::control::{send_control_command, spawn_control_service, ControlEvent};
 use ams_mpris::ui::mpris_client::{spawn_backend, PlaybackSnapshot};
+use ams_mpris::ui::tray::{spawn_tray, TrayHandle};
 use ams_mpris::ui::AppleLyricsApp;
 use anyhow::Result;
 use clap::Parser;
@@ -36,6 +37,10 @@ struct Cli {
     /// Start in bare floating text mode (fully transparent background).
     #[arg(long)]
     bare: bool,
+
+    /// Disable the top-bar system tray icon (StatusNotifierItem).
+    #[arg(long)]
+    no_tray: bool,
 
     /// Toggle click-through lock on an already-running `ams-lyrics` instance and exit.
     #[arg(long)]
@@ -167,16 +172,26 @@ fn main() -> Result<()> {
         return handle_toggle_lock();
     }
 
-    // Single-instance check: relaunching unlocks an already-running overlay instead of
+    // Single-instance check: relaunching shows and unlocks an already-running overlay instead of
     // opening a duplicate window.
-    match send_control_command(ControlEvent::Unlock) {
+    match send_control_command(ControlEvent::ShowAndUnlock) {
         Ok(true) => {
-            println!("Unlocked existing ams-lyrics instance");
+            println!("Showed and unlocked existing ams-lyrics instance");
             return Ok(());
         }
         Ok(false) => {}
         Err(err) => {
-            warn!("Could not query existing ams-lyrics D-Bus instance: {err}");
+            debug!("D-Bus ShowAndUnlock failed, trying legacy Unlock fallback: {err}");
+            match send_control_command(ControlEvent::Unlock) {
+                Ok(true) => {
+                    println!("Unlocked existing ams-lyrics instance");
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(unlock_err) => {
+                    warn!("Could not query existing ams-lyrics D-Bus instance: {unlock_err}");
+                }
+            }
         }
     }
 
@@ -215,6 +230,7 @@ fn main() -> Result<()> {
     let allow_any_player = cli.any_player;
     let start_compact = cli.compact;
     let start_bare = cli.bare;
+    let no_tray = cli.no_tray;
     let snap_for_ui = Arc::clone(&snapshot);
     let mut cmd_rx_opt = Some(cmd_rx);
     let mut control_tx_opt = Some(control_tx);
@@ -231,9 +247,20 @@ fn main() -> Result<()> {
                 egui_ctx.request_repaint();
             });
 
+            let ctrl_tx_for_tray = control_tx_opt.as_ref().cloned();
+
             if let Some(ctrl_tx) = control_tx_opt.take() {
                 spawn_control_service(ctrl_tx, Arc::clone(&repaint_cb));
             }
+
+            let tray_handle = if no_tray {
+                info!("System tray icon disabled (--no-tray)");
+                TrayHandle::disabled()
+            } else if let Some(ctrl_tx) = ctrl_tx_for_tray {
+                spawn_tray(cmd_tx.clone(), ctrl_tx, Arc::clone(&repaint_cb))
+            } else {
+                TrayHandle::disabled()
+            };
 
             if let Some(rx) = cmd_rx_opt.take() {
                 spawn_backend(
@@ -242,6 +269,7 @@ fn main() -> Result<()> {
                     Arc::clone(&snapshot),
                     rx,
                     repaint_cb,
+                    tray_handle.clone(),
                 );
             }
 
@@ -254,6 +282,7 @@ fn main() -> Result<()> {
                 snap_for_ui,
                 cmd_tx,
                 ctrl_rx,
+                tray_handle,
                 start_compact,
                 start_bare,
             )))

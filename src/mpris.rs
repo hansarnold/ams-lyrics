@@ -13,6 +13,8 @@ use crate::state::{MediaState, StateChange};
 
 pub const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 pub const MPRIS_BUS_NAME: &str = "org.mpris.MediaPlayer2.iphone_ams";
+pub const STATUS_BUS_NAME: &str = "io.github.hansarnold.AmsMpris";
+pub const STATUS_OBJECT_PATH: &str = "/io/github/hansarnold/AmsMpris";
 
 struct RootInterface {
     identity: String,
@@ -225,10 +227,89 @@ fn build_metadata_map(st: &MediaState) -> HashMap<String, OwnedValue> {
     map
 }
 
+struct StatusInterface {
+    state: Arc<RwLock<MediaState>>,
+    reconnect_tx: mpsc::UnboundedSender<()>,
+}
+
+#[interface(name = "io.github.hansarnold.AmsMpris")]
+impl StatusInterface {
+    async fn get_status(&self) -> HashMap<String, OwnedValue> {
+        let st = self.state.read().await;
+        build_status_map(&st)
+    }
+
+    async fn reconnect(&self) {
+        info!("Received D-Bus Reconnect request");
+        let _ = self.reconnect_tx.send(());
+    }
+}
+
+fn insert_status_string(map: &mut HashMap<String, OwnedValue>, key: &str, value: &str) {
+    if let Ok(val) = OwnedValue::try_from(Value::from(value.to_string())) {
+        map.insert(key.to_string(), val);
+    }
+}
+
+pub fn build_status_map(st: &MediaState) -> HashMap<String, OwnedValue> {
+    let mut map: HashMap<String, OwnedValue> = HashMap::new();
+    let ignored = st.is_content_ignored();
+    let ble_connected = st.connected_device.is_some();
+
+    map.insert("ble_connected".to_string(), OwnedValue::from(ble_connected));
+    insert_status_string(
+        &mut map,
+        "device_name",
+        st.connected_device.as_deref().unwrap_or(""),
+    );
+    insert_status_string(
+        &mut map,
+        "device_address",
+        st.connected_address.as_deref().unwrap_or(""),
+    );
+    insert_status_string(&mut map, "adapter_name", &st.adapter_name);
+    map.insert("advertising".to_string(), OwnedValue::from(st.advertising));
+    insert_status_string(
+        &mut map,
+        "player_name",
+        if ble_connected {
+            st.player_name.as_str()
+        } else {
+            ""
+        },
+    );
+    insert_status_string(&mut map, "filtered_reason", &st.filtered_reason());
+    insert_status_string(
+        &mut map,
+        "playback_status",
+        st.effective_playback_status().as_str(),
+    );
+    insert_status_string(&mut map, "title", if ignored { "" } else { &st.title });
+    insert_status_string(&mut map, "artist", if ignored { "" } else { &st.artist });
+    insert_status_string(&mut map, "album", if ignored { "" } else { &st.album });
+
+    let position_ms = if ignored {
+        0
+    } else {
+        st.current_position_us() / 1_000
+    };
+    let duration_ms = if ignored { 0 } else { st.duration_us / 1_000 };
+
+    map.insert("position_ms".to_string(), OwnedValue::from(position_ms));
+    map.insert("duration_ms".to_string(), OwnedValue::from(duration_ms));
+    map.insert(
+        "last_event_age_secs".to_string(),
+        OwnedValue::from(st.last_event_age_secs()),
+    );
+
+    map
+}
+
 pub async fn run_mpris_server(
     state: Arc<RwLock<MediaState>>,
     mut state_rx: mpsc::UnboundedReceiver<StateChange>,
     cmd_tx: mpsc::UnboundedSender<RemoteCommand>,
+    reconnect_tx: mpsc::UnboundedSender<()>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let root = RootInterface {
@@ -238,20 +319,27 @@ pub async fn run_mpris_server(
         state: Arc::clone(&state),
         cmd_tx,
     };
+    let status = StatusInterface {
+        state: Arc::clone(&state),
+        reconnect_tx,
+    };
 
     let conn = connection::Builder::session()
         .context("Failed to connect to session D-Bus (is DBUS_SESSION_BUS_ADDRESS set?)")?
         .name(MPRIS_BUS_NAME)
         .with_context(|| format!("Failed to acquire MPRIS2 bus name '{MPRIS_BUS_NAME}'"))?
+        .name(STATUS_BUS_NAME)
+        .with_context(|| format!("Failed to acquire status bus name '{STATUS_BUS_NAME}'"))?
         .serve_at(MPRIS_OBJECT_PATH, root)?
         .serve_at(MPRIS_OBJECT_PATH, player)?
+        .serve_at(STATUS_OBJECT_PATH, status)?
         .build()
         .await
         .context("Failed to start MPRIS2 D-Bus server")?;
 
     info!(
-        "MPRIS2 server listening on session D-Bus as '{}' ({})",
-        MPRIS_BUS_NAME, MPRIS_OBJECT_PATH
+        "MPRIS2 server listening on session D-Bus as '{}' ({}) and '{}' ({})",
+        MPRIS_BUS_NAME, MPRIS_OBJECT_PATH, STATUS_BUS_NAME, STATUS_OBJECT_PATH
     );
 
     let iface_ref = conn
@@ -358,5 +446,117 @@ mod tests {
         let restored = build_metadata_map(&st);
         assert!(restored.contains_key("xesam:title"));
         assert!(restored.contains_key("xesam:artist"));
+    }
+
+    #[test]
+    fn test_build_status_map_fields_and_filtering() {
+        let t0 = Instant::now();
+        let mut st = MediaState {
+            adapter_name: "hci0".to_string(),
+            advertising: true,
+            connected_device: Some("hans的iPhone".to_string()),
+            connected_address: Some("AA:BB:CC:DD:EE:FF".to_string()),
+            last_ams_event: Some(t0),
+            ..Default::default()
+        };
+        st.apply_attribute_at(
+            EntityId::Player as u8,
+            PlayerAttribute::Name as u8,
+            "Music",
+            t0,
+        );
+        st.apply_attribute_at(
+            EntityId::Track as u8,
+            TrackAttribute::Title as u8,
+            "DOWN BY LAW",
+            t0,
+        );
+        st.apply_attribute_at(
+            EntityId::Track as u8,
+            TrackAttribute::Artist as u8,
+            "Killer Mike",
+            t0,
+        );
+        st.apply_attribute_at(
+            EntityId::Track as u8,
+            TrackAttribute::Album as u8,
+            "MICHAEL",
+            t0,
+        );
+        st.apply_attribute_at(
+            EntityId::Track as u8,
+            TrackAttribute::Duration as u8,
+            "200.0",
+            t0,
+        );
+        st.apply_attribute_at(
+            EntityId::Player as u8,
+            PlayerAttribute::PlaybackInfo as u8,
+            "1,1.0,15.0",
+            t0,
+        );
+
+        let map = build_status_map(&st);
+        assert_eq!(map.len(), 14);
+        assert!(bool::try_from(&map["ble_connected"]).unwrap());
+        assert_eq!(
+            String::try_from(map["device_name"].clone()).unwrap(),
+            "hans的iPhone"
+        );
+        assert_eq!(
+            String::try_from(map["device_address"].clone()).unwrap(),
+            "AA:BB:CC:DD:EE:FF"
+        );
+        assert_eq!(
+            String::try_from(map["adapter_name"].clone()).unwrap(),
+            "hci0"
+        );
+        assert!(bool::try_from(&map["advertising"]).unwrap());
+        assert_eq!(
+            String::try_from(map["player_name"].clone()).unwrap(),
+            "Music"
+        );
+        assert_eq!(
+            String::try_from(map["filtered_reason"].clone()).unwrap(),
+            ""
+        );
+        assert_eq!(
+            String::try_from(map["playback_status"].clone()).unwrap(),
+            "Playing"
+        );
+        assert_eq!(
+            String::try_from(map["title"].clone()).unwrap(),
+            "DOWN BY LAW"
+        );
+        assert_eq!(
+            String::try_from(map["artist"].clone()).unwrap(),
+            "Killer Mike"
+        );
+        assert_eq!(String::try_from(map["album"].clone()).unwrap(), "MICHAEL");
+        assert!(i64::try_from(&map["position_ms"]).unwrap() >= 15_000);
+        assert_eq!(i64::try_from(&map["duration_ms"]).unwrap(), 200_000);
+        assert!(i64::try_from(&map["last_event_age_secs"]).unwrap() >= 0);
+
+        // Switching to a video app clears exposed title/artist/album/position/duration and sets filtered_reason.
+        st.apply_attribute_at(
+            EntityId::Player as u8,
+            PlayerAttribute::Name as u8,
+            "Bilibili",
+            t0,
+        );
+        let filtered = build_status_map(&st);
+        assert_eq!(
+            String::try_from(filtered["filtered_reason"].clone()).unwrap(),
+            "Video app filtered: Bilibili"
+        );
+        assert_eq!(
+            String::try_from(filtered["playback_status"].clone()).unwrap(),
+            "Stopped"
+        );
+        assert_eq!(String::try_from(filtered["title"].clone()).unwrap(), "");
+        assert_eq!(String::try_from(filtered["artist"].clone()).unwrap(), "");
+        assert_eq!(String::try_from(filtered["album"].clone()).unwrap(), "");
+        assert_eq!(i64::try_from(&filtered["position_ms"]).unwrap(), 0);
+        assert_eq!(i64::try_from(&filtered["duration_ms"]).unwrap(), 0);
     }
 }

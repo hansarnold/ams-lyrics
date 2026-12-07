@@ -59,16 +59,29 @@ const KNOWN_MUSIC_APPS: &[&str] = &[
     "汽水",
 ];
 
-/// Returns `true` if the iPhone media app/content should be filtered out as video/browser content.
-pub fn is_ignored_video_content(player_name: &str, duration_us: i64) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IgnoreReason {
+    VideoApp,
+    LongNonMusic,
+}
+
+fn ignore_reason(player_name: &str, duration_us: i64) -> Option<IgnoreReason> {
     let lower = player_name.to_lowercase();
     if KNOWN_MUSIC_APPS.iter().any(|k| lower.contains(k)) {
-        return false;
+        return None;
     }
     if KNOWN_VIDEO_APPS.iter().any(|k| lower.contains(k)) {
-        return true;
+        return Some(IgnoreReason::VideoApp);
     }
-    !player_name.trim().is_empty() && duration_us > LONG_NON_MUSIC_DURATION_US
+    if !player_name.trim().is_empty() && duration_us > LONG_NON_MUSIC_DURATION_US {
+        return Some(IgnoreReason::LongNonMusic);
+    }
+    None
+}
+
+/// Returns `true` if the iPhone media app/content should be filtered out as video/browser content.
+pub fn is_ignored_video_content(player_name: &str, duration_us: i64) -> bool {
+    ignore_reason(player_name, duration_us).is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +122,11 @@ impl StateChange {
 
 #[derive(Debug, Clone)]
 pub struct MediaState {
+    pub adapter_name: String,
+    pub advertising: bool,
     pub connected_device: Option<String>,
+    pub connected_address: Option<String>,
+    pub last_ams_event: Option<Instant>,
     pub player_name: String,
     pub title: String,
     pub artist: String,
@@ -129,7 +146,11 @@ pub struct MediaState {
 impl Default for MediaState {
     fn default() -> Self {
         Self {
+            adapter_name: String::new(),
+            advertising: false,
             connected_device: None,
+            connected_address: None,
+            last_ams_event: None,
             player_name: String::from("Apple Music"),
             title: String::new(),
             artist: String::new(),
@@ -157,6 +178,33 @@ impl MediaState {
 
     pub fn is_content_ignored(&self) -> bool {
         self.ignore_video_apps && is_ignored_video_content(&self.player_name, self.duration_us)
+    }
+
+    /// Returns a human-readable reason when content is filtered out, or `""` when not filtered.
+    pub fn filtered_reason(&self) -> String {
+        if !self.ignore_video_apps {
+            return String::new();
+        }
+        match ignore_reason(&self.player_name, self.duration_us) {
+            Some(IgnoreReason::VideoApp) => format!("Video app filtered: {}", self.player_name),
+            Some(IgnoreReason::LongNonMusic) => {
+                String::from("Long non-music content (>20m) filtered")
+            }
+            None => String::new(),
+        }
+    }
+
+    /// Elapsed seconds since the last AMS event at `now`, or `-1` if no event has been received.
+    pub fn last_event_age_secs_at(&self, now: Instant) -> i64 {
+        match self.last_ams_event {
+            Some(ts) => now.saturating_duration_since(ts).as_secs() as i64,
+            None => -1,
+        }
+    }
+
+    /// Elapsed seconds since the last AMS event, or `-1` if no event has been received.
+    pub fn last_event_age_secs(&self) -> i64 {
+        self.last_event_age_secs_at(Instant::now())
     }
 
     pub fn effective_playback_status(&self) -> MprisPlaybackStatus {
@@ -341,6 +389,8 @@ impl MediaState {
     pub fn mark_disconnected(&mut self) -> StateChange {
         let mut change = StateChange::default();
         self.connected_device = None;
+        self.connected_address = None;
+        self.player_name.clear();
         self.supported_commands.clear();
 
         let had_metadata = !self.title.is_empty()
@@ -623,6 +673,7 @@ mod tests {
         let t0 = Instant::now();
         let mut st = MediaState {
             connected_device: Some("iPhone".to_string()),
+            connected_address: Some("AA:BB:CC:DD:EE:FF".to_string()),
             ..Default::default()
         };
         st.apply_attribute_at(
@@ -660,6 +711,7 @@ mod tests {
         assert!(ch.metadata_changed);
         assert!(ch.playback_status_changed);
         assert!(st.connected_device.is_none());
+        assert!(st.connected_address.is_none());
         assert!(st.title.is_empty());
         assert!(st.artist.is_empty());
         assert!(st.album.is_empty());
@@ -670,5 +722,47 @@ mod tests {
         // Calling mark_disconnected again when already empty/stopped produces no change.
         let ch_again = st.mark_disconnected();
         assert!(!ch_again.any());
+    }
+
+    #[test]
+    fn test_filtered_reason() {
+        let mut st = MediaState {
+            player_name: "Music".to_string(),
+            duration_us: 45 * 60 * 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(st.filtered_reason(), "");
+
+        st.player_name = "Bilibili".to_string();
+        st.duration_us = 3 * 60 * 1_000_000;
+        assert_eq!(st.filtered_reason(), "Video app filtered: Bilibili");
+
+        st.player_name = "Podcasts".to_string();
+        st.duration_us = LONG_NON_MUSIC_DURATION_US;
+        assert_eq!(st.filtered_reason(), "");
+
+        st.duration_us = LONG_NON_MUSIC_DURATION_US + 1;
+        assert_eq!(
+            st.filtered_reason(),
+            "Long non-music content (>20m) filtered"
+        );
+
+        // Disabling video filtering clears the reason.
+        st.ignore_video_apps = false;
+        assert_eq!(st.filtered_reason(), "");
+        st.player_name = "YouTube".to_string();
+        assert_eq!(st.filtered_reason(), "");
+    }
+
+    #[test]
+    fn test_last_event_age_secs() {
+        let t0 = Instant::now();
+        let mut st = MediaState::default();
+        assert_eq!(st.last_event_age_secs(), -1);
+        assert_eq!(st.last_event_age_secs_at(t0), -1);
+
+        st.last_ams_event = Some(t0);
+        assert_eq!(st.last_event_age_secs_at(t0), 0);
+        assert_eq!(st.last_event_age_secs_at(t0 + Duration::from_secs(42)), 42);
     }
 }

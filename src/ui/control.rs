@@ -17,6 +17,8 @@ const CONTROL_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum ControlEvent {
     ToggleLock,
     Unlock,
+    ToggleVisible,
+    ShowAndUnlock,
     Quit,
 }
 
@@ -26,6 +28,8 @@ impl ControlEvent {
         match self {
             ControlEvent::ToggleLock => "ToggleLock",
             ControlEvent::Unlock => "Unlock",
+            ControlEvent::ToggleVisible => "ToggleVisible",
+            ControlEvent::ShowAndUnlock => "ShowAndUnlock",
             ControlEvent::Quit => "Quit",
         }
     }
@@ -51,6 +55,14 @@ impl ControlInterface {
 
     async fn unlock(&self) {
         self.dispatch(ControlEvent::Unlock);
+    }
+
+    async fn toggle_visible(&self) {
+        self.dispatch(ControlEvent::ToggleVisible);
+    }
+
+    async fn show_and_unlock(&self) {
+        self.dispatch(ControlEvent::ShowAndUnlock);
     }
 
     async fn quit(&self) {
@@ -227,6 +239,8 @@ mod tests {
     fn test_control_event_method_names() {
         assert_eq!(ControlEvent::ToggleLock.method_name(), "ToggleLock");
         assert_eq!(ControlEvent::Unlock.method_name(), "Unlock");
+        assert_eq!(ControlEvent::ToggleVisible.method_name(), "ToggleVisible");
+        assert_eq!(ControlEvent::ShowAndUnlock.method_name(), "ShowAndUnlock");
         assert_eq!(ControlEvent::Quit.method_name(), "Quit");
     }
 
@@ -246,13 +260,17 @@ mod tests {
 
         iface.toggle_lock().await;
         iface.unlock().await;
+        iface.toggle_visible().await;
+        iface.show_and_unlock().await;
         iface.quit().await;
 
         assert_eq!(rx.try_recv().ok(), Some(ControlEvent::ToggleLock));
         assert_eq!(rx.try_recv().ok(), Some(ControlEvent::Unlock));
+        assert_eq!(rx.try_recv().ok(), Some(ControlEvent::ToggleVisible));
+        assert_eq!(rx.try_recv().ok(), Some(ControlEvent::ShowAndUnlock));
         assert_eq!(rx.try_recv().ok(), Some(ControlEvent::Quit));
         assert!(rx.try_recv().is_err());
-        assert_eq!(repaint_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(repaint_calls.load(Ordering::SeqCst), 5);
     }
 
     #[test]
@@ -269,6 +287,8 @@ mod tests {
         assert!(xml.contains("io.github.hansarnold.AmsLyrics"), "xml: {xml}");
         assert!(xml.contains("name=\"ToggleLock\""), "xml: {xml}");
         assert!(xml.contains("name=\"Unlock\""), "xml: {xml}");
+        assert!(xml.contains("name=\"ToggleVisible\""), "xml: {xml}");
+        assert!(xml.contains("name=\"ShowAndUnlock\""), "xml: {xml}");
         assert!(xml.contains("name=\"Quit\""), "xml: {xml}");
     }
 }

@@ -15,6 +15,7 @@ It consists of two decoupled binaries:
 - **Keeps AirPods audio on iPhone**: Advertises as a BLE peripheral accessory rather than a Classic A2DP Bluetooth speaker.
 - **Truncated string recovery**: Automatically fetches full UTF-8 titles/artists via AMS `Entity Attribute` when truncated by BLE MTU.
 - **Reverse media controls & auto-reconnect**: Desktop media keys and the lyrics HUD control Play/Pause/Next/Previous on your iPhone, with automatic paired-device failover and video/browser app filtering (opt out via `--all-apps`).
+- **Live daemon diagnostics & reconnect CLI**: Inspect BLE connection, active iOS player, filter state, and last event age anytime with `ams-mpris --status` (or `--status --json`), or force a BLE reconnect with `ams-mpris --reconnect`.
 
 ### Apple Music-Style Floating Lyrics (`ams-lyrics`)
 - **Frosted glass card & bare floating text modes**: Translucent obsidian card with subtle per-track mood tint and 1px specular border, or fully transparent floating typography over any app.
@@ -22,7 +23,8 @@ It consists of two decoupled binaries:
 - **Enhanced word-by-word & bilingual support**: Parses standard LRC, multi-timestamp LRC, Enhanced word-synced `<mm:ss.xx>` LRC, and dual-language translations.
 - **LRCLIB primary + NetEase fallback + local cache**: Exact `/api/get` lookup with duration-scored `/api/search` fallback; cached under `~/.cache/ams-lyrics/`.
 - **Per-song timing offset & remembered geometry**: Adjust `±0.2s` on the fly with per-track persistence, and keep window position and custom sizes across restarts.
-- **Zero-clutter hover HUD & click-through lock**: Controls fade in only on hover; lock click-through mode and unlock anytime by clicking the **AMS Lyrics** app icon (single-instance unlock-on-relaunch) or running `ams-lyrics --toggle-lock`.
+- **Top-bar system tray icon (pure Rust D-Bus SNI)**: Shows live BLE/playback status at a glance (green when playing music, amber when paused/filtered, gray when disconnected/offline) with a live-updating menu for track info, lyrics source/offset, Play/Pause/Next/Previous, Lock/Unlock Click-Through, Hide/Show Lyrics, and Reconnect BLE & Refresh (gracefully skipped on desktops without a StatusNotifierWatcher; disable via `--no-tray`).
+- **Zero-clutter hover HUD, hover-only status dot & click-through lock**: The floating lyrics window stays completely clean when not hovered. On hover, controls fade in along with a 7px status dot beside the track title (green/amber/coral) that reveals live BLE/player/filter/lyrics diagnostics in its tooltip. Lock click-through mode and unlock/show anytime from the tray icon, by clicking the **AMS Lyrics** app icon (single-instance show-and-unlock on relaunch), or via `ams-lyrics --toggle-lock`.
 
 ## Quick Start
 
@@ -69,12 +71,13 @@ In a second terminal (or from your desktop application menu after installing):
 Optional CLI flags:
 - `--compact`: Start in 2-line floating subtitle bar mode
 - `--bare`: Start in fully transparent floating-text mode (no card backdrop)
+- `--no-tray`: Disable the top-bar system tray icon (StatusNotifierItem)
 - `--player <NAME>`: Pin to a specific MPRIS2 player (by default, `ams-lyrics` strictly attaches to `iphone_ams` so desktop browser tabs cannot hijack the overlay)
 - `--any-player`: Allow attaching to other desktop MPRIS2 music players when `iphone_ams` is unavailable (web browsers remain excluded unless explicitly named via `--player`)
 - `--toggle-lock`: Toggle click-through lock on a running `ams-lyrics` instance (via Session D-Bus, with `SIGUSR1` fallback)
 - `--quit`: Cleanly close a running `ams-lyrics` instance (via Session D-Bus, with `SIGTERM` fallback)
 
-**Single-instance & Click-Icon-to-Unlock:** Launching `ams-lyrics` (or clicking the **AMS Lyrics** icon in your application launcher/dock) while an instance is already running automatically sends `Unlock` to the existing window instead of opening a duplicate overlay. You can also right-click the desktop icon for **Toggle Click-Through Lock** and **Quit Lyrics Overlay** actions.
+**Single-instance & Click-Icon-to-Show/Unlock:** Launching `ams-lyrics` (or clicking the **AMS Lyrics** icon in your application launcher/dock) while an instance is already running automatically sends `ShowAndUnlock` to the existing window so it becomes both visible and unlocked instead of opening a duplicate overlay. You can also control lock, visibility, playback, and BLE reconnect from the top-bar tray icon, or right-click the desktop icon for **Toggle Click-Through Lock** and **Quit Lyrics Overlay** actions.
 
 ### Keyboard Shortcuts (when overlay is focused & unlocked)
 
@@ -97,17 +100,33 @@ A running `ams-lyrics` overlay registers a single-instance control service on yo
 - **Bus name:** `io.github.hansarnold.AmsLyrics`
 - **Object path:** `/io/github/hansarnold/AmsLyrics`
 - **Interface:** `io.github.hansarnold.AmsLyrics`
-- **Methods:** `ToggleLock()`, `Unlock()`, `Quit()`
+- **Methods:** `ToggleLock()`, `Unlock()`, `ToggleVisible()`, `ShowAndUnlock()`, `Quit()`
 
 For example, you can control the overlay directly with `gdbus` or `busctl`:
 
 ```bash
 busctl --user call io.github.hansarnold.AmsLyrics /io/github/hansarnold/AmsLyrics io.github.hansarnold.AmsLyrics ToggleLock
-busctl --user call io.github.hansarnold.AmsLyrics /io/github/hansarnold/AmsLyrics io.github.hansarnold.AmsLyrics Unlock
+busctl --user call io.github.hansarnold.AmsLyrics /io/github/hansarnold/AmsLyrics io.github.hansarnold.AmsLyrics ToggleVisible
+busctl --user call io.github.hansarnold.AmsLyrics /io/github/hansarnold/AmsLyrics io.github.hansarnold.AmsLyrics ShowAndUnlock
 busctl --user call io.github.hansarnold.AmsLyrics /io/github/hansarnold/AmsLyrics io.github.hansarnold.AmsLyrics Quit
 ```
 
 `SIGUSR1` (`pkill -USR1 ams-lyrics`) is also kept for backward compatibility.
+
+### Daemon Status & Reconnect D-Bus Interface (`io.github.hansarnold.AmsMpris`)
+
+A running `ams-mpris` daemon exposes live BLE diagnostics and reconnect control on Session D-Bus (consumed by `ams-lyrics` for its system tray icon and hover status dot, and by `ams-mpris --status` / `--reconnect`):
+
+- **Bus name:** `io.github.hansarnold.AmsMpris`
+- **Object path:** `/io/github/hansarnold/AmsMpris`
+- **Interface:** `io.github.hansarnold.AmsMpris`
+- **Methods:** `GetStatus() -> a{sv}`, `Reconnect()`
+
+```bash
+ams-mpris --status
+ams-mpris --status --json
+ams-mpris --reconnect
+```
 
 ## Installation & Packaging
 
@@ -237,6 +256,9 @@ systemctl --user enable --now ams-lyrics.service
 --no-advertise      Disable BLE peripheral advertising (attach to already-connected devices only)
 --no-mpris          Disable MPRIS2 D-Bus server (terminal monitor mode only)
 --all-apps          Expose all iPhone media apps (disable default filtering of video/browser apps)
+--status            Query a running `ams-mpris` daemon's BLE/playback status over D-Bus and exit
+--json              Format `--status` output as JSON
+--reconnect         Ask a running `ams-mpris` daemon to drop and re-establish its BLE connection and exit
 ```
 
 ## License

@@ -11,28 +11,36 @@ use crate::ui::hud::paint_toast;
 use crate::ui::mpris_client::{PlaybackSnapshot, UiCommand};
 use crate::ui::render::LineHeightCache;
 use crate::ui::theme::paint_apple_glass_backdrop;
+use crate::ui::tray::TrayHandle;
 use crate::ui::x11_pin;
 
 /// Side effects produced by applying a [`ControlEvent`] to the overlay state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlAction {
     pub mouse_passthrough: Option<bool>,
+    pub visible: Option<bool>,
     pub toast_message: Option<&'static str>,
     pub close_window: bool,
 }
 
-/// Apply a [`ControlEvent`] to `click_through` and return the resulting viewport/UI actions.
-pub fn apply_control_event(click_through: &mut bool, event: ControlEvent) -> ControlAction {
+/// Apply a [`ControlEvent`] to `click_through` and `window_visible` and return the resulting
+/// viewport/UI actions.
+pub fn apply_control_event(
+    click_through: &mut bool,
+    window_visible: &mut bool,
+    event: ControlEvent,
+) -> ControlAction {
     match event {
         ControlEvent::ToggleLock => {
             *click_through = !*click_through;
             let msg = if *click_through {
-                "Click-through Locked · Click app icon or run `ams-lyrics --toggle-lock` to unlock"
+                "Click-through Locked · Use tray icon, app icon, or `ams-lyrics --toggle-lock` to unlock"
             } else {
                 "Overlay Unlocked"
             };
             ControlAction {
                 mouse_passthrough: Some(*click_through),
+                visible: None,
                 toast_message: Some(msg),
                 close_window: false,
             }
@@ -42,19 +50,53 @@ pub fn apply_control_event(click_through: &mut bool, event: ControlEvent) -> Con
                 *click_through = false;
                 ControlAction {
                     mouse_passthrough: Some(false),
+                    visible: None,
                     toast_message: Some("Overlay Unlocked"),
                     close_window: false,
                 }
             } else {
                 ControlAction {
                     mouse_passthrough: None,
+                    visible: None,
                     toast_message: Some("Overlay Ready"),
                     close_window: false,
                 }
             }
         }
+        ControlEvent::ToggleVisible => {
+            *window_visible = !*window_visible;
+            ControlAction {
+                mouse_passthrough: None,
+                visible: Some(*window_visible),
+                toast_message: if *window_visible {
+                    Some("Lyrics Shown")
+                } else {
+                    None
+                },
+                close_window: false,
+            }
+        }
+        ControlEvent::ShowAndUnlock => {
+            let was_hidden = !*window_visible;
+            let was_locked = *click_through;
+            *window_visible = true;
+            *click_through = false;
+            let toast_message = match (was_hidden, was_locked) {
+                (true, true) => Some("Lyrics Shown & Unlocked"),
+                (true, false) => Some("Lyrics Shown"),
+                (false, true) => Some("Overlay Unlocked"),
+                (false, false) => Some("Overlay Ready"),
+            };
+            ControlAction {
+                mouse_passthrough: was_locked.then_some(false),
+                visible: Some(true),
+                toast_message,
+                close_window: false,
+            }
+        }
         ControlEvent::Quit => ControlAction {
             mouse_passthrough: None,
+            visible: None,
             toast_message: None,
             close_window: true,
         },
@@ -77,13 +119,16 @@ pub struct AppleLyricsApp {
     last_frame: Instant,
     pub(super) layout_cache: LineHeightCache,
 
-    // Click-through lock state + external D-Bus / SIGUSR1 control receiver
+    // Click-through lock & visibility state + external D-Bus / tray / SIGUSR1 control receiver
     click_through: bool,
+    window_visible: bool,
     control_rx: mpsc::UnboundedReceiver<ControlEvent>,
+    tray_handle: TrayHandle,
     toast: Option<(String, Instant)>,
 
     // Re-apply AlwaysOnTop/EWMH floating state once window is mapped by Mutter/X11
     pub(super) started_at: Instant,
+    pin_since: Instant,
     pin_applied_stage: u8,
 
     // Throttled window position & size persistence
@@ -99,6 +144,7 @@ impl AppleLyricsApp {
         snapshot: Arc<RwLock<PlaybackSnapshot>>,
         cmd_tx: mpsc::UnboundedSender<UiCommand>,
         control_rx: mpsc::UnboundedReceiver<ControlEvent>,
+        tray_handle: TrayHandle,
         start_compact: bool,
         start_bare: bool,
     ) -> Self {
@@ -119,6 +165,8 @@ impl AppleLyricsApp {
             prefs.glass_mode = false;
         }
 
+        tray_handle.update_ui_state(false, true);
+
         let now = Instant::now();
         Self {
             snapshot,
@@ -134,9 +182,12 @@ impl AppleLyricsApp {
             last_frame: now,
             layout_cache: LineHeightCache::default(),
             click_through: false,
+            window_visible: true,
             control_rx,
+            tray_handle,
             toast: None,
             started_at: now,
+            pin_since: now,
             pin_applied_stage: 0,
             geometry_dirty_since: None,
             last_geometry_change: None,
@@ -146,12 +197,25 @@ impl AppleLyricsApp {
     }
 
     fn apply_control_action(&mut self, ctx: &egui::Context, action: ControlAction) {
+        if let Some(visible) = action.visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+            if visible {
+                // Re-apply AlwaysOnTop / X11 floating state after the window is mapped again.
+                self.pin_applied_stage = 0;
+                self.pin_since = Instant::now();
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+            }
+        }
         if let Some(passthrough) = action.mouse_passthrough {
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(passthrough));
         }
         if let Some(msg) = action.toast_message {
             self.toast = Some((msg.to_string(), Instant::now() + Duration::from_secs(4)));
         }
+        self.tray_handle
+            .update_ui_state(self.click_through, self.window_visible);
         if action.close_window {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -159,7 +223,8 @@ impl AppleLyricsApp {
 
     fn drain_control_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.control_rx.try_recv() {
-            let action = apply_control_event(&mut self.click_through, event);
+            let action =
+                apply_control_event(&mut self.click_through, &mut self.window_visible, event);
             let should_close = action.close_window;
             self.apply_control_action(ctx, action);
             if should_close {
@@ -169,7 +234,11 @@ impl AppleLyricsApp {
     }
 
     pub(super) fn toggle_click_through(&mut self, ctx: &egui::Context) {
-        let action = apply_control_event(&mut self.click_through, ControlEvent::ToggleLock);
+        let action = apply_control_event(
+            &mut self.click_through,
+            &mut self.window_visible,
+            ControlEvent::ToggleLock,
+        );
         self.apply_control_action(ctx, action);
     }
 
@@ -189,8 +258,10 @@ impl AppleLyricsApp {
     }
 
     fn sync_window_geometry(&mut self, ctx: &egui::Context, now: Instant) {
-        // Wait briefly after startup so the window manager finishes initial placement.
-        if now.saturating_duration_since(self.started_at) < Duration::from_millis(500) {
+        // Wait briefly after startup or re-show so the window manager finishes placement.
+        if !self.window_visible
+            || now.saturating_duration_since(self.pin_since) < Duration::from_millis(500)
+        {
             return;
         }
 
@@ -342,23 +413,28 @@ impl eframe::App for AppleLyricsApp {
             .clamp(0.001, 0.08);
         self.last_frame = now;
 
-        // Mutter (GNOME X11) ignores pre-map AlwaysOnTop hints; re-apply post-map.
-        let elapsed_ms = now.saturating_duration_since(self.started_at).as_millis();
-        if self.pin_applied_stage == 0 && elapsed_ms >= 150 {
-            self.pin_applied_stage = 1;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                egui::WindowLevel::AlwaysOnTop,
-            ));
-            x11_pin::apply_x11_floating_state(frame, true);
-        } else if self.pin_applied_stage == 1 && elapsed_ms >= 900 {
-            self.pin_applied_stage = 2;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                egui::WindowLevel::AlwaysOnTop,
-            ));
-            x11_pin::apply_x11_floating_state(frame, true);
-        }
-
         self.drain_control_events(ctx);
+
+        // Mutter (GNOME X11) ignores pre-map AlwaysOnTop hints; re-apply post-map.
+        if self.window_visible {
+            let elapsed_ms = now.saturating_duration_since(self.pin_since).as_millis();
+            if self.pin_applied_stage == 0 && elapsed_ms >= 150 {
+                self.pin_applied_stage = 1;
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+                x11_pin::apply_x11_floating_state(frame, true);
+            } else if self.pin_applied_stage == 1 && elapsed_ms >= 900 {
+                self.pin_applied_stage = 2;
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+                x11_pin::apply_x11_floating_state(frame, true);
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
 
         if !self.click_through {
             self.handle_shortcuts(ctx);
@@ -540,18 +616,24 @@ mod tests {
     #[test]
     fn test_apply_control_event_toggle_lock_roundtrip() {
         let mut locked = false;
+        let mut visible = true;
 
-        let lock_action = apply_control_event(&mut locked, ControlEvent::ToggleLock);
+        let lock_action = apply_control_event(&mut locked, &mut visible, ControlEvent::ToggleLock);
         assert!(locked);
+        assert!(visible);
         assert_eq!(lock_action.mouse_passthrough, Some(true));
+        assert_eq!(lock_action.visible, None);
         assert!(lock_action
             .toast_message
             .is_some_and(|m| m.contains("Locked")));
         assert!(!lock_action.close_window);
 
-        let unlock_action = apply_control_event(&mut locked, ControlEvent::ToggleLock);
+        let unlock_action =
+            apply_control_event(&mut locked, &mut visible, ControlEvent::ToggleLock);
         assert!(!locked);
+        assert!(visible);
         assert_eq!(unlock_action.mouse_passthrough, Some(false));
+        assert_eq!(unlock_action.visible, None);
         assert_eq!(unlock_action.toast_message, Some("Overlay Unlocked"));
         assert!(!unlock_action.close_window);
     }
@@ -559,26 +641,69 @@ mod tests {
     #[test]
     fn test_apply_control_event_unlock_when_locked_vs_already_unlocked() {
         let mut locked = true;
-        let unlocked = apply_control_event(&mut locked, ControlEvent::Unlock);
+        let mut visible = true;
+        let unlocked = apply_control_event(&mut locked, &mut visible, ControlEvent::Unlock);
         assert!(!locked);
+        assert!(visible);
         assert_eq!(unlocked.mouse_passthrough, Some(false));
+        assert_eq!(unlocked.visible, None);
         assert_eq!(unlocked.toast_message, Some("Overlay Unlocked"));
         assert!(!unlocked.close_window);
 
         // Unlocking when already unlocked leaves passthrough untouched and shows "Overlay Ready".
-        let ready = apply_control_event(&mut locked, ControlEvent::Unlock);
+        let ready = apply_control_event(&mut locked, &mut visible, ControlEvent::Unlock);
         assert!(!locked);
         assert_eq!(ready.mouse_passthrough, None);
+        assert_eq!(ready.visible, None);
         assert_eq!(ready.toast_message, Some("Overlay Ready"));
         assert!(!ready.close_window);
     }
 
     #[test]
+    fn test_apply_control_event_toggle_visible_and_show_and_unlock() {
+        let mut locked = false;
+        let mut visible = true;
+
+        let hide = apply_control_event(&mut locked, &mut visible, ControlEvent::ToggleVisible);
+        assert!(!visible);
+        assert_eq!(hide.visible, Some(false));
+        assert_eq!(hide.mouse_passthrough, None);
+        assert_eq!(hide.toast_message, None);
+        assert!(!hide.close_window);
+
+        let show = apply_control_event(&mut locked, &mut visible, ControlEvent::ToggleVisible);
+        assert!(visible);
+        assert_eq!(show.visible, Some(true));
+        assert_eq!(show.toast_message, Some("Lyrics Shown"));
+
+        // Hidden + locked -> ShowAndUnlock restores BOTH visibility and unlocked state.
+        locked = true;
+        visible = false;
+        let both = apply_control_event(&mut locked, &mut visible, ControlEvent::ShowAndUnlock);
+        assert!(!locked);
+        assert!(visible);
+        assert_eq!(both.visible, Some(true));
+        assert_eq!(both.mouse_passthrough, Some(false));
+        assert_eq!(both.toast_message, Some("Lyrics Shown & Unlocked"));
+        assert!(!both.close_window);
+
+        // Already visible & unlocked -> keeps visible=Some(true), passthrough=None.
+        let ready = apply_control_event(&mut locked, &mut visible, ControlEvent::ShowAndUnlock);
+        assert!(!locked);
+        assert!(visible);
+        assert_eq!(ready.visible, Some(true));
+        assert_eq!(ready.mouse_passthrough, None);
+        assert_eq!(ready.toast_message, Some("Overlay Ready"));
+    }
+
+    #[test]
     fn test_apply_control_event_quit_requests_close() {
         let mut locked = true;
-        let quit = apply_control_event(&mut locked, ControlEvent::Quit);
+        let mut visible = true;
+        let quit = apply_control_event(&mut locked, &mut visible, ControlEvent::Quit);
         assert!(quit.close_window);
         assert_eq!(quit.mouse_passthrough, None);
+        assert_eq!(quit.visible, None);
         assert_eq!(quit.toast_message, None);
     }
 }

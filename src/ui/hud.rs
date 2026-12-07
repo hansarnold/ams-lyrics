@@ -7,6 +7,64 @@ use crate::ui::app::AppleLyricsApp;
 use crate::ui::fonts::BOLD_FAMILY;
 use crate::ui::mpris_client::{LyricsLoadState, PlaybackSnapshot, UiCommand};
 use crate::ui::theme::layout_single_line_elided;
+use crate::ui::tray::{classify_connection_state, ConnectionVisualState};
+
+fn status_dot_rgb(state: ConnectionVisualState) -> (u8, u8, u8) {
+    match state {
+        ConnectionVisualState::ActiveMusic => (0x34, 0xC7, 0x59), // #34C759
+        ConnectionVisualState::ConnectedIdleOrFiltered => (0xFF, 0xCC, 0x00), // #FFCC00
+        ConnectionVisualState::Disconnected => (0xFF, 0x5A, 0x5F), // #FF5A5F
+    }
+}
+
+pub(crate) fn format_status_tooltip(snap: &PlaybackSnapshot) -> String {
+    let mut lines = Vec::with_capacity(5);
+
+    if !snap.daemon_running {
+        lines.push("Status: ams-mpris daemon offline".to_string());
+    } else if !snap.ble_connected {
+        lines.push("Status: iPhone disconnected (daemon running)".to_string());
+    } else {
+        let device = if snap.device_name.trim().is_empty() {
+            "iPhone"
+        } else {
+            snap.device_name.trim()
+        };
+        if !snap.device_address.trim().is_empty() {
+            lines.push(format!("Device: {device} ({})", snap.device_address.trim()));
+        } else {
+            lines.push(format!("Device: {device}"));
+        }
+
+        if !snap.ios_player_name.trim().is_empty() {
+            lines.push(format!("iOS Player: {}", snap.ios_player_name.trim()));
+        }
+        if !snap.filtered_reason.trim().is_empty() {
+            lines.push(format!("Filtered: {}", snap.filtered_reason.trim()));
+        }
+    }
+
+    if snap.daemon_running {
+        if snap.last_event_age_secs >= 0 {
+            lines.push(format!("Last BLE event: {}s ago", snap.last_event_age_secs));
+        } else {
+            lines.push("Last BLE event: none".to_string());
+        }
+    }
+
+    let lyrics_line = match &snap.lyrics {
+        LyricsLoadState::Ready(r) => {
+            let offset_secs = (snap.user_offset_ms as f64) / 1000.0;
+            format!("Lyrics: {} ({offset_secs:+.1}s)", r.source)
+        }
+        LyricsLoadState::Loading => "Lyrics: Searching…".to_string(),
+        LyricsLoadState::NotFound => "Lyrics: Not found".to_string(),
+        LyricsLoadState::Idle => "Lyrics: Idle".to_string(),
+    };
+    lines.push(lyrics_line);
+
+    lines.join("\n")
+}
 
 impl AppleLyricsApp {
     pub(super) fn paint_hover_hud(
@@ -34,6 +92,27 @@ impl AppleLyricsApp {
         // Top metadata bar filling all available horizontal width before the close button.
         let header_left = full_rect.left() + 18.0;
         let header_top = full_rect.top() + 10.0;
+
+        // Minimal hover-only 7px status dot to the left of the song title.
+        let dot_radius = 3.5_f32;
+        let dot_center = Pos2::new(header_left + dot_radius, header_top + 7.5);
+        let (dr, dg, db) = status_dot_rgb(classify_connection_state(snap));
+        painter.circle_filled(
+            dot_center,
+            dot_radius + 1.5,
+            Color32::from_rgba_unmultiplied(dr, dg, db, (42.0 * a) as u8),
+        );
+        painter.circle_filled(
+            dot_center,
+            dot_radius,
+            Color32::from_rgba_unmultiplied(dr, dg, db, (245.0 * a) as u8),
+        );
+        let dot_hit_rect = Rect::from_center_size(dot_center, Vec2::splat(16.0));
+        ui.interact(dot_hit_rect, ui.id().with("status_dot"), Sense::hover())
+            .on_hover_text(format_status_tooltip(snap));
+
+        let title_left = header_left + 13.0;
+        let title_max_w = (close_rect.left() - 10.0 - title_left).max(50.0);
         let header_text_max_w = (close_rect.left() - 10.0 - header_left).max(60.0);
 
         let title = if snap.title.is_empty() {
@@ -42,10 +121,20 @@ impl AppleLyricsApp {
             &snap.title
         };
         let subtitle = if snap.artist.is_empty() {
-            if snap.connected {
+            if snap.ble_connected {
+                if !snap.filtered_reason.is_empty() {
+                    snap.filtered_reason.as_str()
+                } else if !snap.device_name.is_empty() {
+                    snap.device_name.as_str()
+                } else {
+                    "iPhone Connected"
+                }
+            } else if snap.connected {
                 "iPhone Connected"
+            } else if snap.daemon_running {
+                "iPhone Disconnected"
             } else {
-                "Disconnected"
+                "Daemon Offline"
             }
         } else {
             &snap.artist
@@ -63,10 +152,10 @@ impl AppleLyricsApp {
             title,
             FontId::new(13.0, FontFamily::Name(BOLD_FAMILY.into())),
             Color32::from_rgba_unmultiplied(255, 255, 255, (235.0 * a) as u8),
-            header_text_max_w,
+            title_max_w,
         );
         painter.galley(
-            Pos2::new(header_left, header_top),
+            Pos2::new(title_left, header_top),
             title_galley,
             Color32::WHITE,
         );
@@ -350,4 +439,62 @@ fn hud_chip(ui: &mut egui::Ui, label: &str, alpha: f32, highlight: bool) -> Resp
     .min_size(Vec2::new(22.0, 21.0));
 
     ui.add(btn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lyrics::lrc::ParsedLyrics;
+    use crate::lyrics::ResolvedLyrics;
+
+    #[test]
+    fn test_status_dot_colors_match_spec() {
+        assert_eq!(
+            status_dot_rgb(ConnectionVisualState::ActiveMusic),
+            (0x34, 0xC7, 0x59)
+        );
+        assert_eq!(
+            status_dot_rgb(ConnectionVisualState::ConnectedIdleOrFiltered),
+            (0xFF, 0xCC, 0x00)
+        );
+        assert_eq!(
+            status_dot_rgb(ConnectionVisualState::Disconnected),
+            (0xFF, 0x5A, 0x5F)
+        );
+    }
+
+    #[test]
+    fn test_format_status_tooltip_live_diagnostics() {
+        let offline = PlaybackSnapshot::default();
+        let tip_off = format_status_tooltip(&offline);
+        assert!(tip_off.contains("daemon offline"));
+        assert!(tip_off.contains("Lyrics: Idle"));
+
+        let connected = PlaybackSnapshot {
+            daemon_running: true,
+            ble_connected: true,
+            device_name: "hans的iPhone".to_string(),
+            device_address: "AA:BB:CC:DD:EE:FF".to_string(),
+            ios_player_name: "Bilibili".to_string(),
+            filtered_reason: "Video app filtered: Bilibili".to_string(),
+            last_event_age_secs: 5,
+            user_offset_ms: 200,
+            lyrics: LyricsLoadState::Ready(ResolvedLyrics {
+                parsed: ParsedLyrics {
+                    lines: Vec::new(),
+                    is_synced: true,
+                    offset_ms: 0,
+                },
+                source: "LRCLIB · Cache".to_string(),
+                instrumental: false,
+            }),
+            ..Default::default()
+        };
+        let tip = format_status_tooltip(&connected);
+        assert!(tip.contains("Device: hans的iPhone (AA:BB:CC:DD:EE:FF)"));
+        assert!(tip.contains("iOS Player: Bilibili"));
+        assert!(tip.contains("Filtered: Video app filtered: Bilibili"));
+        assert!(tip.contains("Last BLE event: 5s ago"));
+        assert!(tip.contains("Lyrics: LRCLIB · Cache (+0.2s)"));
+    }
 }

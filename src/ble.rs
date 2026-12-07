@@ -42,6 +42,17 @@ struct AmsCharacteristics {
     remote_command: Option<Characteristic>,
 }
 
+enum SessionOutcome {
+    Disconnected,
+    ReconnectRequested,
+}
+
+async fn recv_reconnect(rx: &mut mpsc::UnboundedReceiver<()>) {
+    if rx.recv().await.is_none() {
+        std::future::pending::<()>().await;
+    }
+}
+
 struct AmsSessionContext<'a> {
     device: &'a Device,
     dev_name: &'a str,
@@ -50,6 +61,7 @@ struct AmsSessionContext<'a> {
     state: Arc<RwLock<MediaState>>,
     state_tx: &'a mpsc::UnboundedSender<StateChange>,
     cmd_rx: &'a mut mpsc::UnboundedReceiver<RemoteCommand>,
+    reconnect_rx: &'a mut mpsc::UnboundedReceiver<()>,
     shutdown_rx: &'a mut tokio::sync::watch::Receiver<bool>,
 }
 
@@ -58,6 +70,7 @@ pub async fn run_ble_loop(
     state: Arc<RwLock<MediaState>>,
     state_tx: mpsc::UnboundedSender<StateChange>,
     mut cmd_rx: mpsc::UnboundedReceiver<RemoteCommand>,
+    mut reconnect_rx: mpsc::UnboundedReceiver<()>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let session = bluer::Session::new()
@@ -195,6 +208,12 @@ pub async fn run_ble_loop(
         None
     };
 
+    {
+        let mut st = state.write().await;
+        st.adapter_name = adapter.name().to_string();
+        st.advertising = _adv_handle.is_some();
+    }
+
     let mut poll_tick = interval(Duration::from_secs(2));
     let mut failed_cooldowns: HashMap<Address, Instant> = HashMap::new();
 
@@ -202,6 +221,16 @@ pub async fn run_ble_loop(
         if *shutdown_rx.borrow() {
             info!("Shutting down BLE AMS loop");
             break;
+        }
+
+        // Drain any reconnect requests queued before scanning and clear cooldowns.
+        let mut reconnect_pending = false;
+        while reconnect_rx.try_recv().is_ok() {
+            reconnect_pending = true;
+        }
+        if reconnect_pending {
+            info!("Manual BLE reconnect requested; clearing cooldowns and re-scanning");
+            failed_cooldowns.clear();
         }
 
         // Prune expired device failure cooldowns.
@@ -228,9 +257,10 @@ pub async fn run_ble_loop(
                 {
                     let mut st = state.write().await;
                     st.connected_device = Some(dev_name.clone());
+                    st.connected_address = Some(dev_addr.to_string());
                 }
 
-                let session_failed = match run_ams_session(AmsSessionContext {
+                let immediate_rescan = match run_ams_session(AmsSessionContext {
                     device: &device,
                     dev_name: &dev_name,
                     chars,
@@ -238,14 +268,23 @@ pub async fn run_ble_loop(
                     state: Arc::clone(&state),
                     state_tx: &state_tx,
                     cmd_rx: &mut cmd_rx,
+                    reconnect_rx: &mut reconnect_rx,
                     shutdown_rx: &mut shutdown_rx,
                 })
                 .await
                 {
-                    Ok(()) => {
+                    Ok(SessionOutcome::Disconnected) => {
                         info!("AMS session on '{}' disconnected cleanly", dev_name);
                         failed_cooldowns.remove(&dev_addr);
                         false
+                    }
+                    Ok(SessionOutcome::ReconnectRequested) => {
+                        info!(
+                            "AMS session on '{}' interrupted for manual reconnect; re-discovering immediately",
+                            dev_name
+                        );
+                        failed_cooldowns.clear();
+                        true
                     }
                     Err(err) => {
                         warn!(
@@ -267,9 +306,8 @@ pub async fn run_ble_loop(
                     let _ = state_tx.send(change);
                 }
 
-                // Immediately re-scan so another live AMS device (e.g. newly bonded iPhone
-                // identity address after an RPA swap) is picked up without waiting for poll_tick.
-                if session_failed {
+                // Immediately re-scan after a failure (e.g. RPA swap) or manual reconnect request.
+                if immediate_rescan {
                     continue;
                 }
             }
@@ -281,12 +319,22 @@ pub async fn run_ble_loop(
 
         tokio::select! {
             _ = poll_tick.tick() => {}
+            _ = recv_reconnect(&mut reconnect_rx) => {
+                while reconnect_rx.try_recv().is_ok() {}
+                info!("Manual BLE reconnect requested; clearing cooldowns and re-scanning");
+                failed_cooldowns.clear();
+            }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
             }
         }
+    }
+
+    {
+        let mut st = state.write().await;
+        st.advertising = false;
     }
 
     Ok(())
@@ -403,7 +451,7 @@ async fn discover_ams_characteristics(device: &Device) -> Result<Option<AmsChara
     Ok(None)
 }
 
-async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<()> {
+async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<SessionOutcome> {
     let AmsSessionContext {
         device,
         dev_name,
@@ -412,6 +460,7 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<()> {
         state,
         state_tx,
         cmd_rx,
+        reconnect_rx,
         shutdown_rx,
     } = ctx;
     // 1. Enable GATT notifications on Entity Update (triggers encryption/bonding if needed).
@@ -500,6 +549,10 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<()> {
         .context("Failed to subscribe to AMS Track attributes")?;
 
     info!("Subscribed to AMS Player & Track updates on '{dev_name}'");
+    {
+        let mut st = state.write().await;
+        st.last_ams_event = Some(Instant::now());
+    }
 
     let mut liveness_tick = interval(Duration::from_secs(2));
 
@@ -529,6 +582,7 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<()> {
                         parse_supported_commands(&data).into_iter().collect();
                     debug!("Supported AMS remote commands updated: {:?}", cmds);
                     let mut st = state.write().await;
+                    st.last_ams_event = Some(Instant::now());
                     st.supported_commands = cmds;
                 } else {
                     debug!("Remote Command stream closed");
@@ -550,6 +604,12 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<()> {
                 }
             }
 
+            _ = recv_reconnect(reconnect_rx) => {
+                while reconnect_rx.try_recv().is_ok() {}
+                info!("Manual BLE reconnect requested; breaking out of AMS session on '{dev_name}'");
+                return Ok(SessionOutcome::ReconnectRequested);
+            }
+
             _ = liveness_tick.tick() => {
                 if !device.is_connected().await.unwrap_or(false) {
                     debug!("Device '{dev_name}' is no longer connected");
@@ -565,7 +625,7 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(SessionOutcome::Disconnected)
 }
 
 async fn handle_entity_update(
@@ -576,6 +636,8 @@ async fn handle_entity_update(
 ) {
     let Some(mut pkt) = parse_entity_update(data) else {
         debug!("Ignoring short Entity Update packet ({} bytes)", data.len());
+        let mut st = state.write().await;
+        st.last_ams_event = Some(Instant::now());
         return;
     };
 
@@ -615,6 +677,7 @@ async fn handle_entity_update(
 
     let (change, summary) = {
         let mut st = state.write().await;
+        st.last_ams_event = Some(Instant::now());
         let change = st.apply_attribute(pkt.entity_id, pkt.attribute_id, &pkt.value);
         let summary = if change.any() {
             Some(format!(

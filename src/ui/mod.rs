@@ -5,6 +5,7 @@ mod hud;
 pub mod mpris_client;
 mod render;
 mod theme;
+pub mod tray;
 pub mod x11_pin;
 
 pub use app::AppleLyricsApp;

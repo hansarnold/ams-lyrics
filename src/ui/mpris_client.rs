@@ -12,6 +12,13 @@ use zbus::{Connection, Proxy};
 use crate::lyrics::cache::LyricsCache;
 use crate::lyrics::{LyricsFetcher, ResolvedLyrics, TrackQuery};
 use crate::mpris::{MPRIS_BUS_NAME, MPRIS_OBJECT_PATH};
+use crate::ui::tray::TrayHandle;
+
+pub const DAEMON_STATUS_BUS_NAME: &str = "io.github.hansarnold.AmsMpris";
+pub const DAEMON_STATUS_OBJECT_PATH: &str = "/io/github/hansarnold/AmsMpris";
+pub const DAEMON_STATUS_INTERFACE: &str = "io.github.hansarnold.AmsMpris";
+
+const DAEMON_STATUS_POLL_EVERY_TICKS: u64 = 4;
 
 #[derive(Debug, Clone)]
 pub enum LyricsLoadState {
@@ -25,6 +32,13 @@ pub enum LyricsLoadState {
 pub struct PlaybackSnapshot {
     pub connected: bool,
     pub player_bus: String,
+    pub daemon_running: bool,
+    pub ble_connected: bool,
+    pub device_name: String,
+    pub device_address: String,
+    pub ios_player_name: String,
+    pub filtered_reason: String,
+    pub last_event_age_secs: i64,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -42,6 +56,13 @@ impl Default for PlaybackSnapshot {
         Self {
             connected: false,
             player_bus: String::new(),
+            daemon_running: false,
+            ble_connected: false,
+            device_name: String::new(),
+            device_address: String::new(),
+            ios_player_name: String::new(),
+            filtered_reason: String::new(),
+            last_event_age_secs: -1,
             title: String::new(),
             artist: String::new(),
             album: String::new(),
@@ -92,6 +113,7 @@ pub enum UiCommand {
     AdjustOffsetMs(i64),
     ResetOffset,
     RefreshLyrics,
+    ReconnectBle,
 }
 
 pub fn spawn_backend(
@@ -100,6 +122,7 @@ pub fn spawn_backend(
     snapshot: Arc<RwLock<PlaybackSnapshot>>,
     cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    tray_handle: TrayHandle,
 ) {
     std::thread::Builder::new()
         .name("ams-lyrics-backend".to_string())
@@ -114,6 +137,7 @@ pub fn spawn_backend(
                 snapshot,
                 cmd_rx,
                 repaint_cb,
+                tray_handle,
             ));
         })
         .expect("Failed to spawn backend thread");
@@ -128,6 +152,7 @@ struct LyricsFetchContext {
     cache: Arc<Mutex<LyricsCache>>,
     snapshot: Arc<RwLock<PlaybackSnapshot>>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    tray_handle: TrayHandle,
     fetch_gen: Arc<AtomicU64>,
 }
 
@@ -219,12 +244,90 @@ fn clear_disconnected_snapshot(snap: &mut PlaybackSnapshot) {
     snap.lyrics = LyricsLoadState::Idle;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonStatus {
+    ble_connected: bool,
+    device_name: String,
+    device_address: String,
+    ios_player_name: String,
+    filtered_reason: String,
+    last_event_age_secs: i64,
+}
+
+fn parse_daemon_status(map: &HashMap<String, OwnedValue>) -> DaemonStatus {
+    DaemonStatus {
+        ble_connected: extract_bool(map, "ble_connected").unwrap_or(false),
+        device_name: extract_string(map, "device_name").unwrap_or_default(),
+        device_address: extract_string(map, "device_address").unwrap_or_default(),
+        ios_player_name: extract_string(map, "player_name").unwrap_or_default(),
+        filtered_reason: extract_string(map, "filtered_reason").unwrap_or_default(),
+        last_event_age_secs: extract_i64(map, "last_event_age_secs").unwrap_or(-1),
+    }
+}
+
+/// Apply polled daemon status into `snap`, gracefully degrading when running against an older
+/// `ams-mpris` binary that exposes MPRIS2 (`org.mpris.MediaPlayer2.iphone_ams`) without
+/// `io.github.hansarnold.AmsMpris`.
+fn apply_daemon_status(
+    snap: &mut PlaybackSnapshot,
+    polled: Option<&DaemonStatus>,
+    active_bus: Option<&str>,
+) -> bool {
+    let prev = (
+        snap.daemon_running,
+        snap.ble_connected,
+        snap.device_name.clone(),
+        snap.device_address.clone(),
+        snap.ios_player_name.clone(),
+        snap.filtered_reason.clone(),
+        snap.last_event_age_secs,
+    );
+
+    if let Some(status) = polled {
+        snap.daemon_running = true;
+        snap.ble_connected = status.ble_connected;
+        snap.device_name.clone_from(&status.device_name);
+        snap.device_address.clone_from(&status.device_address);
+        snap.ios_player_name.clone_from(&status.ios_player_name);
+        snap.filtered_reason.clone_from(&status.filtered_reason);
+        snap.last_event_age_secs = status.last_event_age_secs;
+    } else if active_bus == Some(MPRIS_BUS_NAME) {
+        // Legacy ams-mpris without io.github.hansarnold.AmsMpris interface.
+        snap.daemon_running = true;
+        snap.ble_connected = snap.playing || !snap.title.is_empty();
+        snap.device_name.clear();
+        snap.device_address.clear();
+        snap.ios_player_name.clear();
+        snap.filtered_reason.clear();
+        snap.last_event_age_secs = -1;
+    } else {
+        snap.daemon_running = false;
+        snap.ble_connected = false;
+        snap.device_name.clear();
+        snap.device_address.clear();
+        snap.ios_player_name.clear();
+        snap.filtered_reason.clear();
+        snap.last_event_age_secs = -1;
+    }
+
+    prev != (
+        snap.daemon_running,
+        snap.ble_connected,
+        snap.device_name.clone(),
+        snap.device_address.clone(),
+        snap.ios_player_name.clone(),
+        snap.filtered_reason.clone(),
+        snap.last_event_age_secs,
+    )
+}
+
 async fn run_backend_loop(
     preferred_player: Option<String>,
     allow_any_player: bool,
     snapshot: Arc<RwLock<PlaybackSnapshot>>,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    tray_handle: TrayHandle,
 ) {
     let conn = match Connection::session().await {
         Ok(c) => c,
@@ -239,18 +342,23 @@ async fn run_backend_loop(
         cache: Arc::new(Mutex::new(LyricsCache::open())),
         snapshot: Arc::clone(&snapshot),
         repaint_cb: Arc::clone(&repaint_cb),
+        tray_handle: tray_handle.clone(),
         fetch_gen: Arc::new(AtomicU64::new(0)),
     };
 
     let mut active_bus: Option<String> = None;
     let mut last_track_key = String::new();
     let mut pending_fetch: Option<PendingLyricsFetch> = None;
+    let mut tick_count: u64 = 0;
 
     let mut tick = interval(Duration::from_millis(250));
 
     loop {
         tokio::select! {
             _ = tick.tick() => {
+                let poll_daemon = tick_count.is_multiple_of(DAEMON_STATUS_POLL_EVERY_TICKS);
+                tick_count = tick_count.wrapping_add(1);
+
                 let target_bus = pick_mpris_bus(&conn, preferred_player.as_deref(), allow_any_player).await;
                 if target_bus != active_bus {
                     if let Some(ref b) = target_bus {
@@ -261,14 +369,31 @@ async fn run_backend_loop(
                     active_bus = target_bus.clone();
                 }
 
+                let daemon_status = if poll_daemon {
+                    Some(poll_daemon_status(&conn).await)
+                } else {
+                    None
+                };
+
                 let Some(bus) = active_bus.as_deref() else {
                     if pending_fetch.take().is_some() {
                         fetch_ctx.fetch_gen.fetch_add(1, Ordering::AcqRel);
                     }
                     last_track_key.clear();
                     let mut snap = snapshot.write().unwrap();
+                    let mut needs_repaint = false;
                     if snap.connected {
                         clear_disconnected_snapshot(&mut snap);
+                        needs_repaint = true;
+                    }
+                    if let Some(ref maybe_status) = daemon_status {
+                        if apply_daemon_status(&mut snap, maybe_status.as_ref(), None) {
+                            needs_repaint = true;
+                        }
+                    }
+                    tray_handle.update_from_snapshot(&snap);
+                    drop(snap);
+                    if needs_repaint {
                         repaint_cb();
                     }
                     continue;
@@ -283,6 +408,9 @@ async fn run_backend_loop(
                         {
                             let mut snap = snapshot.write().unwrap();
                             apply_polled_snapshot(&mut snap, bus, &polled, track_changed);
+                            if let Some(ref maybe_status) = daemon_status {
+                                apply_daemon_status(&mut snap, maybe_status.as_ref(), Some(bus));
+                            }
 
                             if !new_query.is_valid() {
                                 snap.lyrics = LyricsLoadState::Idle;
@@ -304,12 +432,23 @@ async fn run_backend_loop(
                             } else if let Some(ref mut pending) = pending_fetch {
                                 pending.update(new_query, tokio::time::Instant::now());
                             }
+                            tray_handle.update_from_snapshot(&snap);
                         }
 
                         repaint_cb();
                     }
                     Err(err) => {
                         debug!("Failed polling MPRIS player '{bus}': {err}");
+                        if let Some(ref maybe_status) = daemon_status {
+                            let mut snap = snapshot.write().unwrap();
+                            let changed =
+                                apply_daemon_status(&mut snap, maybe_status.as_ref(), Some(bus));
+                            tray_handle.update_from_snapshot(&snap);
+                            drop(snap);
+                            if changed {
+                                repaint_cb();
+                            }
+                        }
                     }
                 }
             }
@@ -337,6 +476,7 @@ async fn run_backend_loop(
                         apply_polled_snapshot(&mut snap, bus, &polled, false);
                         snap.lyrics = LyricsLoadState::Idle;
                         last_track_key.clear();
+                        tray_handle.update_from_snapshot(&snap);
                         drop(snap);
                         repaint_cb();
                         continue;
@@ -356,6 +496,7 @@ async fn run_backend_loop(
                                 fetch_ctx.cache.lock().unwrap().get_offset_ms(&latest_query);
                             snap.lyrics = LyricsLoadState::Loading;
                         }
+                        tray_handle.update_from_snapshot(&snap);
                         drop(snap);
                         repaint_cb();
                     }
@@ -393,6 +534,7 @@ async fn run_backend_loop(
                         let query = {
                             let mut snap = snapshot.write().unwrap();
                             snap.user_offset_ms = (snap.user_offset_ms + delta).clamp(-30_000, 30_000);
+                            tray_handle.update_from_snapshot(&snap);
                             (snap.current_query(), snap.user_offset_ms)
                         };
                         if query.0.is_valid() {
@@ -404,6 +546,7 @@ async fn run_backend_loop(
                         let query = {
                             let mut snap = snapshot.write().unwrap();
                             snap.user_offset_ms = 0;
+                            tray_handle.update_from_snapshot(&snap);
                             snap.current_query()
                         };
                         if query.is_valid() {
@@ -413,64 +556,117 @@ async fn run_backend_loop(
                     }
                     UiCommand::RefreshLyrics => {
                         info!("Manual refresh requested: resetting MPRIS2 session and lyrics");
-                        let _ = active_bus.take();
-                        last_track_key.clear();
-                        pending_fetch = None;
-                        fetch_ctx.fetch_gen.fetch_add(1, Ordering::AcqRel);
-
-                        active_bus = pick_mpris_bus(
+                        refresh_mpris_and_lyrics(
                             &conn,
                             preferred_player.as_deref(),
                             allow_any_player,
+                            &mut active_bus,
+                            &mut last_track_key,
+                            &mut pending_fetch,
+                            &fetch_ctx,
+                            false,
                         )
                         .await;
-
-                        if let Some(bus) = active_bus.as_deref() {
-                            match poll_player(&conn, bus).await {
-                                Ok(polled) => {
-                                    let new_query = polled.to_query();
-                                    let should_fetch = !polled.stopped && new_query.is_valid();
-                                    {
-                                        let mut snap = snapshot.write().unwrap();
-                                        apply_polled_snapshot(&mut snap, bus, &polled, true);
-                                        if should_fetch {
-                                            last_track_key = new_query.identity_key();
-                                            snap.user_offset_ms = fetch_ctx
-                                                .cache
-                                                .lock()
-                                                .unwrap()
-                                                .get_offset_ms(&new_query);
-                                            snap.lyrics = LyricsLoadState::Loading;
-                                        } else {
-                                            snap.lyrics = LyricsLoadState::Idle;
-                                        }
-                                    }
-                                    if should_fetch {
-                                        trigger_lyrics_fetch(new_query, true, fetch_ctx.clone());
-                                    }
-                                    repaint_cb();
-                                }
-                                Err(err) => {
-                                    debug!("Refresh failed polling MPRIS player '{bus}': {err}");
-                                    active_bus = None;
-                                    {
-                                        let mut snap = snapshot.write().unwrap();
-                                        clear_disconnected_snapshot(&mut snap);
-                                    }
-                                    repaint_cb();
-                                }
-                            }
-                        } else {
-                            {
-                                let mut snap = snapshot.write().unwrap();
-                                clear_disconnected_snapshot(&mut snap);
-                            }
-                            repaint_cb();
+                    }
+                    UiCommand::ReconnectBle => {
+                        info!("BLE reconnect & full refresh requested");
+                        if let Err(err) = call_daemon_reconnect(&conn).await {
+                            warn!(
+                                "Failed to call {}.Reconnect on session D-Bus: {err}",
+                                DAEMON_STATUS_INTERFACE
+                            );
                         }
+                        refresh_mpris_and_lyrics(
+                            &conn,
+                            preferred_player.as_deref(),
+                            allow_any_player,
+                            &mut active_bus,
+                            &mut last_track_key,
+                            &mut pending_fetch,
+                            &fetch_ctx,
+                            true,
+                        )
+                        .await;
                     }
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_mpris_and_lyrics(
+    conn: &Connection,
+    preferred_player: Option<&str>,
+    allow_any_player: bool,
+    active_bus: &mut Option<String>,
+    last_track_key: &mut String,
+    pending_fetch: &mut Option<PendingLyricsFetch>,
+    fetch_ctx: &LyricsFetchContext,
+    poll_daemon: bool,
+) {
+    let _ = active_bus.take();
+    last_track_key.clear();
+    *pending_fetch = None;
+    fetch_ctx.fetch_gen.fetch_add(1, Ordering::AcqRel);
+
+    *active_bus = pick_mpris_bus(conn, preferred_player, allow_any_player).await;
+    let daemon_status = if poll_daemon {
+        Some(poll_daemon_status(conn).await)
+    } else {
+        None
+    };
+
+    if let Some(bus) = active_bus.as_deref() {
+        match poll_player(conn, bus).await {
+            Ok(polled) => {
+                let new_query = polled.to_query();
+                let should_fetch = !polled.stopped && new_query.is_valid();
+                {
+                    let mut snap = fetch_ctx.snapshot.write().unwrap();
+                    apply_polled_snapshot(&mut snap, bus, &polled, true);
+                    if let Some(ref maybe_status) = daemon_status {
+                        apply_daemon_status(&mut snap, maybe_status.as_ref(), Some(bus));
+                    }
+                    if should_fetch {
+                        *last_track_key = new_query.identity_key();
+                        snap.user_offset_ms =
+                            fetch_ctx.cache.lock().unwrap().get_offset_ms(&new_query);
+                        snap.lyrics = LyricsLoadState::Loading;
+                    } else {
+                        snap.lyrics = LyricsLoadState::Idle;
+                    }
+                    fetch_ctx.tray_handle.update_from_snapshot(&snap);
+                }
+                if should_fetch {
+                    trigger_lyrics_fetch(new_query, true, fetch_ctx.clone());
+                }
+                (fetch_ctx.repaint_cb)();
+            }
+            Err(err) => {
+                debug!("Refresh failed polling MPRIS player '{bus}': {err}");
+                *active_bus = None;
+                {
+                    let mut snap = fetch_ctx.snapshot.write().unwrap();
+                    clear_disconnected_snapshot(&mut snap);
+                    if let Some(ref maybe_status) = daemon_status {
+                        apply_daemon_status(&mut snap, maybe_status.as_ref(), None);
+                    }
+                    fetch_ctx.tray_handle.update_from_snapshot(&snap);
+                }
+                (fetch_ctx.repaint_cb)();
+            }
+        }
+    } else {
+        {
+            let mut snap = fetch_ctx.snapshot.write().unwrap();
+            clear_disconnected_snapshot(&mut snap);
+            if let Some(ref maybe_status) = daemon_status {
+                apply_daemon_status(&mut snap, maybe_status.as_ref(), None);
+            }
+            fetch_ctx.tray_handle.update_from_snapshot(&snap);
+        }
+        (fetch_ctx.repaint_cb)();
     }
 }
 
@@ -507,6 +703,7 @@ fn trigger_lyrics_fetch(query: TrackQuery, force_refresh: bool, ctx: LyricsFetch
                 LyricsLoadState::NotFound
             }
         };
+        ctx.tray_handle.update_from_snapshot(&snap);
         drop(snap);
         (ctx.repaint_cb)();
     });
@@ -696,6 +893,37 @@ async fn call_player_method(conn: &Connection, bus: &str, method: &str) -> zbus:
     .await?;
     let _: () = proxy.call(method, &()).await?;
     Ok(())
+}
+
+async fn poll_daemon_status(conn: &Connection) -> Option<DaemonStatus> {
+    let proxy = Proxy::new(
+        conn,
+        DAEMON_STATUS_BUS_NAME,
+        DAEMON_STATUS_OBJECT_PATH,
+        DAEMON_STATUS_INTERFACE,
+    )
+    .await
+    .ok()?;
+
+    let map: HashMap<String, OwnedValue> = proxy.call("GetStatus", &()).await.ok()?;
+    Some(parse_daemon_status(&map))
+}
+
+async fn call_daemon_reconnect(conn: &Connection) -> zbus::Result<()> {
+    let proxy = Proxy::new(
+        conn,
+        DAEMON_STATUS_BUS_NAME,
+        DAEMON_STATUS_OBJECT_PATH,
+        DAEMON_STATUS_INTERFACE,
+    )
+    .await?;
+    let _: () = proxy.call("Reconnect", &()).await?;
+    Ok(())
+}
+
+fn extract_bool(map: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
+    let val = map.get(key)?;
+    bool::try_from(val.try_clone().ok()?).ok()
 }
 
 fn extract_string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
@@ -974,5 +1202,67 @@ mod tests {
             vec!["org.mpris.MediaPlayer2.firefox.instance_1_2".to_string()]
         );
         assert!(candidate_mpris_buses(&buses, Some("missing_player"), true).is_empty());
+    }
+
+    #[test]
+    fn test_parse_and_apply_daemon_status_with_legacy_fallback() {
+        let mut map = HashMap::new();
+        map.insert("ble_connected".to_string(), OwnedValue::from(true));
+        map.insert(
+            "device_name".to_string(),
+            OwnedValue::try_from(zbus::zvariant::Value::from("hans的iPhone")).unwrap(),
+        );
+        map.insert(
+            "device_address".to_string(),
+            OwnedValue::try_from(zbus::zvariant::Value::from("AA:BB:CC:DD:EE:FF")).unwrap(),
+        );
+        map.insert(
+            "player_name".to_string(),
+            OwnedValue::try_from(zbus::zvariant::Value::from("Music")).unwrap(),
+        );
+        map.insert(
+            "filtered_reason".to_string(),
+            OwnedValue::try_from(zbus::zvariant::Value::from("")).unwrap(),
+        );
+        map.insert("last_event_age_secs".to_string(), OwnedValue::from(12i64));
+
+        let parsed = parse_daemon_status(&map);
+        assert!(parsed.ble_connected);
+        assert_eq!(parsed.device_name, "hans的iPhone");
+        assert_eq!(parsed.device_address, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(parsed.ios_player_name, "Music");
+        assert!(parsed.filtered_reason.is_empty());
+        assert_eq!(parsed.last_event_age_secs, 12);
+
+        let mut snap = PlaybackSnapshot::default();
+        assert!(apply_daemon_status(
+            &mut snap,
+            Some(&parsed),
+            Some(MPRIS_BUS_NAME)
+        ));
+        assert!(snap.daemon_running);
+        assert!(snap.ble_connected);
+        assert_eq!(snap.device_name, "hans的iPhone");
+        assert_eq!(snap.last_event_age_secs, 12);
+
+        // Identical update reports no change.
+        assert!(!apply_daemon_status(
+            &mut snap,
+            Some(&parsed),
+            Some(MPRIS_BUS_NAME)
+        ));
+
+        // Legacy ams-mpris (no status interface, but MPRIS bus active & playing): degrades gracefully.
+        snap.playing = true;
+        assert!(apply_daemon_status(&mut snap, None, Some(MPRIS_BUS_NAME)));
+        assert!(snap.daemon_running);
+        assert!(snap.ble_connected);
+        assert!(snap.device_name.is_empty());
+        assert_eq!(snap.last_event_age_secs, -1);
+
+        // Daemon completely gone -> offline.
+        assert!(apply_daemon_status(&mut snap, None, None));
+        assert!(!snap.daemon_running);
+        assert!(!snap.ble_connected);
     }
 }
