@@ -9,6 +9,7 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{connection, interface};
 
 use crate::ams::RemoteCommand;
+use crate::ble::BleControl;
 use crate::state::{MediaState, StateChange};
 
 pub const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
@@ -229,7 +230,7 @@ fn build_metadata_map(st: &MediaState) -> HashMap<String, OwnedValue> {
 
 struct StatusInterface {
     state: Arc<RwLock<MediaState>>,
-    reconnect_tx: mpsc::UnboundedSender<()>,
+    control_tx: mpsc::UnboundedSender<BleControl>,
 }
 
 #[interface(name = "io.github.hansarnold.AmsMpris")]
@@ -239,9 +240,14 @@ impl StatusInterface {
         build_status_map(&st)
     }
 
+    async fn refresh(&self) {
+        info!("Received D-Bus Refresh request");
+        let _ = self.control_tx.send(BleControl::Refresh);
+    }
+
     async fn reconnect(&self) {
         info!("Received D-Bus Reconnect request");
-        let _ = self.reconnect_tx.send(());
+        let _ = self.control_tx.send(BleControl::Reconnect);
     }
 }
 
@@ -310,7 +316,7 @@ pub async fn run_mpris_server(
     state: Arc<RwLock<MediaState>>,
     mut state_rx: mpsc::UnboundedReceiver<StateChange>,
     cmd_tx: mpsc::UnboundedSender<RemoteCommand>,
-    reconnect_tx: mpsc::UnboundedSender<()>,
+    control_tx: mpsc::UnboundedSender<BleControl>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let root = RootInterface {
@@ -322,7 +328,7 @@ pub async fn run_mpris_server(
     };
     let status = StatusInterface {
         state: Arc::clone(&state),
-        reconnect_tx,
+        control_tx,
     };
 
     let conn = connection::Builder::session()

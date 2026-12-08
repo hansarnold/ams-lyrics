@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-08
+
+### Added
+- Add a lightweight `Refresh` method on `io.github.hansarnold.AmsMpris` and `ams-mpris --refresh` CLI flag to re-subscribe AMS Entity Updates on the active BLE session without disconnecting Bluetooth.
+
+### Fixed
+- Automatically re-subscribe AMS once (~1.2 s after pausing at track end) to recover when iOS sends out-of-order end-of-track notifications that overwrite the next song's start.
+- Wire the floating overlay refresh button (`↻`) to trigger `io.github.hansarnold.AmsMpris.Refresh` before re-polling MPRIS2 and refetching lyrics so manual refresh recovers stale track state immediately.
+
 ## [0.2.6] - 2026-12-07
 
 ### Added
@@ -67,7 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Measure wrapped lyric heights in compact bar mode to prevent line overlap.
 - Debounce BLE AMS track changes (~150 ms) in `mpris_client` and deduplicate `LyricsFetcher` cache handling.
 
-[Unreleased]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.7...HEAD
+[0.2.7]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.3...v0.2.4

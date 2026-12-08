@@ -564,7 +564,26 @@ async fn run_backend_loop(
                         repaint_cb();
                     }
                     UiCommand::RefreshLyrics => {
-                        info!("Manual refresh requested: resetting MPRIS2 session and lyrics");
+                        info!("Manual refresh requested: syncing iPhone AMS state, MPRIS2 session, and lyrics");
+                        if should_refresh_daemon(
+                            active_bus.as_deref(),
+                            preferred_player.as_deref(),
+                            allow_any_player,
+                        ) {
+                            match call_daemon_refresh(&conn).await {
+                                Ok(()) => {
+                                    // Give iPhone a brief window to push the refreshed AMS snapshot
+                                    // into ams-mpris before polling MPRIS2 and querying lyrics.
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                                Err(err) => {
+                                    debug!(
+                                        "Could not call {}.Refresh on session D-Bus: {err}",
+                                        DAEMON_STATUS_INTERFACE
+                                    );
+                                }
+                            }
+                        }
                         refresh_mpris_and_lyrics(
                             &conn,
                             preferred_player.as_deref(),
@@ -573,7 +592,7 @@ async fn run_backend_loop(
                             &mut last_track_key,
                             &mut pending_fetch,
                             &fetch_ctx,
-                            false,
+                            true,
                         )
                         .await;
                     }
@@ -916,6 +935,37 @@ async fn poll_daemon_status(conn: &Connection) -> Option<DaemonStatus> {
 
     let map: HashMap<String, OwnedValue> = proxy.call("GetStatus", &()).await.ok()?;
     Some(parse_daemon_status(&map))
+}
+
+fn should_refresh_daemon(
+    active_bus: Option<&str>,
+    preferred_player: Option<&str>,
+    allow_any_player: bool,
+) -> bool {
+    if let Some(pref) = preferred_player {
+        let is_ams = pref == "iphone_ams" || pref == MPRIS_BUS_NAME;
+        if !is_ams {
+            return false;
+        }
+    }
+    if allow_any_player {
+        if let Some(bus) = active_bus {
+            return bus == MPRIS_BUS_NAME;
+        }
+    }
+    true
+}
+
+async fn call_daemon_refresh(conn: &Connection) -> zbus::Result<()> {
+    let proxy = Proxy::new(
+        conn,
+        DAEMON_STATUS_BUS_NAME,
+        DAEMON_STATUS_OBJECT_PATH,
+        DAEMON_STATUS_INTERFACE,
+    )
+    .await?;
+    let _: () = proxy.call("Refresh", &()).await?;
+    Ok(())
 }
 
 async fn call_daemon_reconnect(conn: &Connection) -> zbus::Result<()> {
@@ -1302,5 +1352,27 @@ mod tests {
         assert!(apply_daemon_status(&mut snap, None, None));
         assert!(!snap.daemon_running);
         assert!(!snap.ble_connected);
+    }
+
+    #[test]
+    fn test_should_refresh_daemon_targets_ams_only() {
+        assert!(should_refresh_daemon(None, None, false));
+        assert!(should_refresh_daemon(Some(MPRIS_BUS_NAME), None, false));
+        assert!(should_refresh_daemon(
+            Some(MPRIS_BUS_NAME),
+            Some("iphone_ams"),
+            false
+        ));
+        assert!(should_refresh_daemon(
+            Some(MPRIS_BUS_NAME),
+            Some(MPRIS_BUS_NAME),
+            true
+        ));
+        assert!(!should_refresh_daemon(
+            Some("org.mpris.MediaPlayer2.spotify"),
+            None,
+            true
+        ));
+        assert!(!should_refresh_daemon(None, Some("spotify"), false));
     }
 }

@@ -279,7 +279,7 @@ impl AppleLyricsApp {
                     ui.add_space(4.0);
 
                     if hud_chip(ui, "↻", a, false)
-                        .on_hover_text("Refetch lyrics from LRCLIB / NetEase")
+                        .on_hover_text("Sync iPhone state & refetch lyrics")
                         .clicked()
                     {
                         self.layout_cache.clear();

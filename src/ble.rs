@@ -22,7 +22,7 @@ use crate::ams::{
     AMS_ENTITY_UPDATE_UUID, AMS_REMOTE_COMMAND_UUID, AMS_SERVICE_UUID, SUBSCRIBE_PLAYER_CMD,
     SUBSCRIBE_TRACK_CMD,
 };
-use crate::state::{MediaState, StateChange};
+use crate::state::{MediaState, MprisPlaybackStatus, StateChange};
 
 /// Initial backoff duration applied to a BLE device address after an AMS session fails.
 const BASE_BACKOFF_SECS: u64 = 10;
@@ -30,8 +30,66 @@ const BASE_BACKOFF_SECS: u64 = 10;
 const MAX_BACKOFF_SECS: u64 = 60;
 /// Upper bound on single-device BlueZ cleanup operations (`disconnect` / `remove_device`).
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Delay before re-subscribing AMS when playback lands in `Paused` right at track end
+/// (guards against out-of-order end-of-track packets overwriting the next song's start).
+const BOUNDARY_RESYNC_DELAY: Duration = Duration::from_millis(1200);
+/// Proximity to track end (2 seconds in microseconds) that qualifies as a track-boundary pause.
+const TRACK_END_MARGIN_US: i64 = 2_000_000;
 /// Actionable hint appended once a device fails repeatedly without recovering.
 const STUCK_BLUETOOTH_HINT: &str = " (try restarting the bluetooth service if stuck)";
+
+/// Control commands delivered from D-Bus (`io.github.hansarnold.AmsMpris`) to the BLE AMS loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleControl {
+    /// Re-write AMS Entity Update subscriptions on the active BLE session to force iOS
+    /// to immediately push the authoritative current Player & Track snapshot.
+    Refresh,
+    /// Interrupt any active session, clear backoff cooldowns, re-advertise, and re-scan.
+    Reconnect,
+}
+
+fn merge_ble_control(a: BleControl, b: BleControl) -> BleControl {
+    match (a, b) {
+        (BleControl::Reconnect, _) | (_, BleControl::Reconnect) => BleControl::Reconnect,
+        (BleControl::Refresh, BleControl::Refresh) => BleControl::Refresh,
+    }
+}
+
+#[derive(Debug, Default)]
+struct TrackBoundaryResync {
+    pending_deadline: Option<tokio::time::Instant>,
+    resynced_this_pause: bool,
+}
+
+impl TrackBoundaryResync {
+    fn observe(
+        &mut self,
+        status: MprisPlaybackStatus,
+        position_us: i64,
+        duration_us: i64,
+        ignored: bool,
+        now: tokio::time::Instant,
+    ) {
+        let near_track_end = !ignored
+            && status == MprisPlaybackStatus::Paused
+            && duration_us > 0
+            && position_us >= duration_us.saturating_sub(TRACK_END_MARGIN_US);
+
+        if near_track_end {
+            if !self.resynced_this_pause && self.pending_deadline.is_none() {
+                self.pending_deadline = Some(now + BOUNDARY_RESYNC_DELAY);
+            }
+        } else {
+            self.pending_deadline = None;
+            self.resynced_this_pause = false;
+        }
+    }
+
+    fn mark_fired(&mut self) {
+        self.pending_deadline = None;
+        self.resynced_this_pause = true;
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct FailureState {
@@ -197,10 +255,33 @@ enum SessionOutcome {
     ReconnectRequested,
 }
 
-async fn recv_reconnect(rx: &mut mpsc::UnboundedReceiver<()>) {
-    if rx.recv().await.is_none() {
-        std::future::pending::<()>().await;
+async fn recv_ble_control(rx: &mut mpsc::UnboundedReceiver<BleControl>) -> BleControl {
+    match rx.recv().await {
+        Some(mut ctrl) => {
+            while let Ok(next) = rx.try_recv() {
+                ctrl = merge_ble_control(ctrl, next);
+            }
+            ctrl
+        }
+        None => std::future::pending().await,
     }
+}
+
+async fn subscribe_ams_updates(entity_update: &Characteristic) -> Result<()> {
+    // Apple AMS characteristics require ATT Write Request; bluer::write() defaults to Command.
+    let write_req = CharacteristicWriteRequest {
+        op_type: WriteOp::Request,
+        ..Default::default()
+    };
+    entity_update
+        .write_ext(SUBSCRIBE_PLAYER_CMD, &write_req)
+        .await
+        .context("Failed to subscribe to AMS Player attributes")?;
+    entity_update
+        .write_ext(SUBSCRIBE_TRACK_CMD, &write_req)
+        .await
+        .context("Failed to subscribe to AMS Track attributes")?;
+    Ok(())
 }
 
 struct AmsSessionContext<'a> {
@@ -211,7 +292,7 @@ struct AmsSessionContext<'a> {
     state: Arc<RwLock<MediaState>>,
     state_tx: &'a mpsc::UnboundedSender<StateChange>,
     cmd_rx: &'a mut mpsc::UnboundedReceiver<RemoteCommand>,
-    reconnect_rx: &'a mut mpsc::UnboundedReceiver<()>,
+    control_rx: &'a mut mpsc::UnboundedReceiver<BleControl>,
     shutdown_rx: &'a mut tokio::sync::watch::Receiver<bool>,
 }
 
@@ -220,7 +301,7 @@ pub async fn run_ble_loop(
     state: Arc<RwLock<MediaState>>,
     state_tx: mpsc::UnboundedSender<StateChange>,
     mut cmd_rx: mpsc::UnboundedReceiver<RemoteCommand>,
-    mut reconnect_rx: mpsc::UnboundedReceiver<()>,
+    mut control_rx: mpsc::UnboundedReceiver<BleControl>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let session = bluer::Session::new()
@@ -367,12 +448,15 @@ pub async fn run_ble_loop(
             break;
         }
 
-        // Drain any reconnect requests queued before scanning, clear backoff, and re-advertise.
-        let mut reconnect_pending = false;
-        while reconnect_rx.try_recv().is_ok() {
-            reconnect_pending = true;
+        // Drain any control requests queued before scanning; Reconnect clears backoff & re-advertises.
+        let mut pending_control: Option<BleControl> = None;
+        while let Ok(ctrl) = control_rx.try_recv() {
+            pending_control = Some(match pending_control {
+                Some(prev) => merge_ble_control(prev, ctrl),
+                None => ctrl,
+            });
         }
-        if reconnect_pending {
+        if pending_control == Some(BleControl::Reconnect) {
             info!(
                 "Manual BLE reconnect requested; clearing backoff, re-advertising, and re-scanning"
             );
@@ -411,7 +495,7 @@ pub async fn run_ble_loop(
                     state: Arc::clone(&state),
                     state_tx: &state_tx,
                     cmd_rx: &mut cmd_rx,
-                    reconnect_rx: &mut reconnect_rx,
+                    control_rx: &mut control_rx,
                     shutdown_rx: &mut shutdown_rx,
                 })
                 .await
@@ -479,17 +563,23 @@ pub async fn run_ble_loop(
 
         tokio::select! {
             _ = poll_tick.tick() => {}
-            _ = recv_reconnect(&mut reconnect_rx) => {
-                while reconnect_rx.try_recv().is_ok() {}
-                info!("Manual BLE reconnect requested; clearing backoff, re-advertising, and re-scanning");
-                handle_manual_reconnect(
-                    &adapter,
-                    &cfg,
-                    &mut adv_handle,
-                    &mut failure_states,
-                    &state,
-                )
-                .await;
+            ctrl = recv_ble_control(&mut control_rx) => {
+                match ctrl {
+                    BleControl::Reconnect => {
+                        info!("Manual BLE reconnect requested; clearing backoff, re-advertising, and re-scanning");
+                        handle_manual_reconnect(
+                            &adapter,
+                            &cfg,
+                            &mut adv_handle,
+                            &mut failure_states,
+                            &state,
+                        )
+                        .await;
+                    }
+                    BleControl::Refresh => {
+                        info!("BLE AMS refresh requested while disconnected; re-scanning immediately");
+                    }
+                }
             }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -634,7 +724,7 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<SessionOutcome> {
         state,
         state_tx,
         cmd_rx,
-        reconnect_rx,
+        control_rx,
         shutdown_rx,
     } = ctx;
     // 1. Enable GATT notifications on Entity Update (triggers encryption/bonding if needed).
@@ -706,21 +796,11 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<SessionOutcome> {
     };
 
     // 3. Write AMS Entity Update subscriptions using Write-With-Response (WriteOp::Request).
-    //    Apple AMS characteristics require ATT Write Request; bluer::write() defaults to Command.
     let write_req = CharacteristicWriteRequest {
         op_type: WriteOp::Request,
         ..Default::default()
     };
-    chars
-        .entity_update
-        .write_ext(SUBSCRIBE_PLAYER_CMD, &write_req)
-        .await
-        .context("Failed to subscribe to AMS Player attributes")?;
-    chars
-        .entity_update
-        .write_ext(SUBSCRIBE_TRACK_CMD, &write_req)
-        .await
-        .context("Failed to subscribe to AMS Track attributes")?;
+    subscribe_ams_updates(&chars.entity_update).await?;
 
     info!("Subscribed to AMS Player & Track updates on '{dev_name}'");
     {
@@ -730,6 +810,7 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<SessionOutcome> {
     }
 
     let mut liveness_tick = interval(Duration::from_secs(2));
+    let mut boundary_resync = TrackBoundaryResync::default();
 
     loop {
         tokio::select! {
@@ -738,12 +819,20 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<SessionOutcome> {
                     debug!("Entity Update notification stream closed");
                     break;
                 };
-                handle_entity_update(
+                if let Some((status, pos_us, dur_us, ignored)) = handle_entity_update(
                     &data,
                     chars.entity_attribute.as_ref(),
                     &state,
                     state_tx,
-                ).await;
+                ).await {
+                    boundary_resync.observe(
+                        status,
+                        pos_us,
+                        dur_us,
+                        ignored,
+                        tokio::time::Instant::now(),
+                    );
+                }
             }
 
             maybe_rc = async {
@@ -780,10 +869,41 @@ async fn run_ams_session(ctx: AmsSessionContext<'_>) -> Result<SessionOutcome> {
                 }
             }
 
-            _ = recv_reconnect(reconnect_rx) => {
-                while reconnect_rx.try_recv().is_ok() {}
-                info!("Manual BLE reconnect requested; breaking out of AMS session on '{dev_name}'");
-                return Ok(SessionOutcome::ReconnectRequested);
+            ctrl = recv_ble_control(control_rx) => {
+                match ctrl {
+                    BleControl::Reconnect => {
+                        info!("Manual BLE reconnect requested; breaking out of AMS session on '{dev_name}'");
+                        return Ok(SessionOutcome::ReconnectRequested);
+                    }
+                    BleControl::Refresh => {
+                        boundary_resync.mark_fired();
+                        if let Err(err) = subscribe_ams_updates(&chars.entity_update).await {
+                            warn!(
+                                "Manual AMS subscription refresh failed on '{dev_name}': {err:#}; ending session to re-attach"
+                            );
+                            return Err(err);
+                        }
+                        info!("Refreshed AMS subscriptions on '{dev_name}' to sync current playback state");
+                    }
+                }
+            }
+
+            _ = async {
+                match boundary_resync.pending_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                boundary_resync.mark_fired();
+                info!(
+                    "Playback paused at track end on '{dev_name}'; re-subscribing AMS to verify current track state"
+                );
+                if let Err(err) = subscribe_ams_updates(&chars.entity_update).await {
+                    warn!(
+                        "Track-boundary AMS resync failed on '{dev_name}': {err:#}; ending session to re-attach"
+                    );
+                    return Err(err);
+                }
             }
 
             _ = liveness_tick.tick() => {
@@ -809,13 +929,13 @@ async fn handle_entity_update(
     entity_attr_char: Option<&Characteristic>,
     state: &Arc<RwLock<MediaState>>,
     state_tx: &mpsc::UnboundedSender<StateChange>,
-) {
+) -> Option<(MprisPlaybackStatus, i64, i64, bool)> {
     let Some(mut pkt) = parse_entity_update(data) else {
         debug!("Ignoring short Entity Update packet ({} bytes)", data.len());
         let mut st = state.write().await;
         st.last_ams_event = Some(Instant::now());
         st.last_error.clear();
-        return;
+        return None;
     };
 
     if pkt.truncated {
@@ -852,7 +972,7 @@ async fn handle_entity_update(
         }
     }
 
-    let (change, summary) = {
+    let (change, summary, observed) = {
         let mut st = state.write().await;
         st.last_ams_event = Some(Instant::now());
         st.last_error.clear();
@@ -873,7 +993,13 @@ async fn handle_entity_update(
         } else {
             None
         };
-        (change, summary)
+        let observed = (
+            st.playback_status,
+            st.current_position_us(),
+            st.duration_us,
+            st.is_content_ignored(),
+        );
+        (change, summary, observed)
     };
 
     if let Some(line) = summary {
@@ -882,6 +1008,7 @@ async fn handle_entity_update(
     if change.any() {
         let _ = state_tx.send(change);
     }
+    Some(observed)
 }
 
 #[cfg(test)]
@@ -1000,5 +1127,101 @@ mod tests {
 
         let order: Vec<&str> = candidates.into_iter().map(|c| c.3).collect();
         assert_eq!(order, vec!["bonded", "paired_only", "trusted_only", "rpa"]);
+    }
+
+    #[test]
+    fn test_merge_ble_control_prioritizes_reconnect() {
+        assert_eq!(
+            merge_ble_control(BleControl::Refresh, BleControl::Refresh),
+            BleControl::Refresh
+        );
+        assert_eq!(
+            merge_ble_control(BleControl::Refresh, BleControl::Reconnect),
+            BleControl::Reconnect
+        );
+        assert_eq!(
+            merge_ble_control(BleControl::Reconnect, BleControl::Refresh),
+            BleControl::Reconnect
+        );
+    }
+
+    #[test]
+    fn test_track_boundary_resync_arms_cancels_and_does_not_loop() {
+        let mut resync = TrackBoundaryResync::default();
+        let t0 = tokio::time::Instant::now();
+        let dur = 289_682_000;
+
+        // Mid-song pause must NOT arm a boundary resync.
+        resync.observe(MprisPlaybackStatus::Paused, 60_000_000, dur, false, t0);
+        assert!(resync.pending_deadline.is_none());
+
+        // Normal track transition: Paused at track end arms, then Playing cancels immediately.
+        resync.observe(MprisPlaybackStatus::Paused, 289_662_000, dur, false, t0);
+        let first_deadline = resync.pending_deadline.expect("should arm near track end");
+        assert_eq!(first_deadline, t0 + BOUNDARY_RESYNC_DELAY);
+
+        resync.observe(
+            MprisPlaybackStatus::Playing,
+            0,
+            285_000_000,
+            false,
+            t0 + Duration::from_millis(50),
+        );
+        assert!(resync.pending_deadline.is_none());
+
+        // Out-of-order transition: Playing 00:00 overwritten by Paused at track end -> arms once.
+        let t1 = t0 + Duration::from_millis(120);
+        resync.observe(MprisPlaybackStatus::Paused, 289_662_000, dur, false, t1);
+        let armed = resync
+            .pending_deadline
+            .expect("should arm on end-of-track pause");
+        // Subsequent metadata updates while still paused at end keep the same deadline.
+        resync.observe(
+            MprisPlaybackStatus::Paused,
+            289_662_000,
+            dur,
+            false,
+            t1 + Duration::from_millis(90),
+        );
+        assert_eq!(resync.pending_deadline, Some(armed));
+
+        // After firing once, repeated Paused-at-end notifications from iOS must NOT re-arm.
+        resync.mark_fired();
+        assert!(resync.pending_deadline.is_none());
+        resync.observe(
+            MprisPlaybackStatus::Paused,
+            289_662_000,
+            dur,
+            false,
+            t1 + Duration::from_secs(2),
+        );
+        assert!(resync.pending_deadline.is_none());
+
+        // Leaving end-of-track (e.g. Playing again) re-enables protection for the next track.
+        resync.observe(
+            MprisPlaybackStatus::Playing,
+            1_000_000,
+            285_000_000,
+            false,
+            t1 + Duration::from_secs(3),
+        );
+        resync.observe(
+            MprisPlaybackStatus::Paused,
+            285_000_000,
+            285_000_000,
+            false,
+            t1 + Duration::from_secs(4),
+        );
+        assert!(resync.pending_deadline.is_some());
+
+        // Ignored video content cancels and never arms.
+        resync.observe(
+            MprisPlaybackStatus::Paused,
+            285_000_000,
+            285_000_000,
+            true,
+            t1 + Duration::from_secs(5),
+        );
+        assert!(resync.pending_deadline.is_none());
     }
 }

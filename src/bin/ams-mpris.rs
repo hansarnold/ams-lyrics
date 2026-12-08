@@ -49,15 +49,19 @@ struct Cli {
     all_apps: bool,
 
     /// Query the running ams-mpris daemon over Session D-Bus and print status.
-    #[arg(long, conflicts_with = "reconnect")]
+    #[arg(long, conflicts_with_all = ["refresh", "reconnect"])]
     status: bool,
 
     /// Emit daemon status as JSON (must be combined with --status).
     #[arg(long, requires = "status")]
     json: bool,
 
+    /// Request the running ams-mpris daemon to re-sync current track state from iPhone without disconnecting BLE.
+    #[arg(long, conflicts_with_all = ["status", "reconnect"])]
+    refresh: bool,
+
     /// Request the running ams-mpris daemon to clear cooldowns and reconnect BLE.
-    #[arg(long, conflicts_with = "status")]
+    #[arg(long, conflicts_with_all = ["status", "refresh"])]
     reconnect: bool,
 }
 
@@ -305,6 +309,30 @@ async fn run_status_command(as_json: bool) -> Result<()> {
     Ok(())
 }
 
+async fn run_refresh_command() -> Result<()> {
+    let conn = zbus::Connection::session()
+        .await
+        .context("Failed to connect to session D-Bus (is DBUS_SESSION_BUS_ADDRESS set?)")?;
+
+    conn.call_method(
+        Some(mpris::STATUS_BUS_NAME),
+        mpris::STATUS_OBJECT_PATH,
+        Some(mpris::STATUS_BUS_NAME),
+        "Refresh",
+        &(),
+    )
+    .await
+    .map_err(|err| {
+        anyhow!(
+            "ams-mpris daemon is not running (could not reach {}): {err}\nStart it with `systemctl --user start ams-mpris` or run `ams-mpris`.",
+            mpris::STATUS_BUS_NAME
+        )
+    })?;
+
+    println!("Sent AMS state refresh request to ams-mpris daemon.");
+    Ok(())
+}
+
 async fn run_reconnect_command() -> Result<()> {
     let conn = zbus::Connection::session()
         .await
@@ -336,6 +364,9 @@ async fn main() -> Result<()> {
     if cli.status {
         return run_status_command(cli.json).await;
     }
+    if cli.refresh {
+        return run_refresh_command().await;
+    }
     if cli.reconnect {
         return run_reconnect_command().await;
     }
@@ -351,7 +382,7 @@ async fn main() -> Result<()> {
     )));
     let (state_tx, state_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let shutdown_tx_sig = shutdown_tx.clone();
@@ -362,7 +393,7 @@ async fn main() -> Result<()> {
     });
 
     let _keep_channels_alive = if cli.no_mpris {
-        Some((cmd_tx.clone(), reconnect_tx.clone()))
+        Some((cmd_tx.clone(), control_tx.clone()))
     } else {
         None
     };
@@ -372,7 +403,7 @@ async fn main() -> Result<()> {
         let shutdown_mpris = shutdown_rx.clone();
         Some(tokio::spawn(async move {
             if let Err(err) =
-                mpris::run_mpris_server(state_mpris, state_rx, cmd_tx, reconnect_tx, shutdown_mpris)
+                mpris::run_mpris_server(state_mpris, state_rx, cmd_tx, control_tx, shutdown_mpris)
                     .await
             {
                 error!("MPRIS2 server exited with error: {err:#}");
@@ -382,7 +413,7 @@ async fn main() -> Result<()> {
         info!("MPRIS2 server disabled (--no-mpris); running in terminal monitor mode");
         drop(state_rx);
         drop(cmd_tx);
-        drop(reconnect_tx);
+        drop(control_tx);
         None
     };
 
@@ -395,7 +426,7 @@ async fn main() -> Result<()> {
     };
 
     let ble_result =
-        ble::run_ble_loop(ble_cfg, state, state_tx, cmd_rx, reconnect_rx, shutdown_rx).await;
+        ble::run_ble_loop(ble_cfg, state, state_tx, cmd_rx, control_rx, shutdown_rx).await;
 
     let _ = shutdown_tx.send(true);
     if let Some(handle) = mpris_handle {
