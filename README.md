@@ -146,7 +146,7 @@ Useful options:
 
 ### Installing `.deb` and `.rpm` Packages
 
-Prebuilt `.deb`, `.rpm`, and `.tar.gz` packages for `x86_64` and `aarch64` are published on GitHub Releases (targeting glibc 2.17+, verified with `readelf -V`, for broad Linux distro compatibility including CentOS/RHEL 7+, Debian 8+, and Ubuntu 14.04+).
+Prebuilt `.deb`, `.rpm`, and `.tar.gz` packages for `x86_64` and `aarch64` are published on GitHub Releases (targeting glibc 2.17+, verified with `readelf -V`, for broad Linux distro compatibility including CentOS/RHEL 7+, Debian 8+, and Ubuntu 14.04+). Release notes for each version tag are maintained in [`CHANGELOG.md`](CHANGELOG.md) and automatically published to the matching GitHub Release (falling back to GitHub's generated release notes if no matching entry exists).
 
 **Debian / Ubuntu (`.deb`):**
 
