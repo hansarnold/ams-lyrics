@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-16
+
+### Fixed
+- Add a cinema-subtitle 1px circular micro-contour and two-layer soft drop shadow (`BareHalo`) in Bare floating-text mode across standard lyrics, word-synced lines, compact 2-line bar mode, breathing dots, and status prompts so white lyrics stay crisp and legible over pure white (`#FFFFFF`) webpages.
+- Lift inactive line opacity floors in Bare mode (`0.65` past / `0.78` upcoming / `1.0` active) so dark contours never bleed through translucent glyphs while preserving 3-tier focus hierarchy on both light and dark backgrounds.
+- Slightly deepen the temporary hover-only scrim in Bare mode so header metadata and HUD controls remain clear when hovering over white webpages.
+
 ## [0.2.7] - 2026-12-08
 
 ### Added
@@ -76,7 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Measure wrapped lyric heights in compact bar mode to prevent line overlap.
 - Debounce BLE AMS track changes (~150 ms) in `mpris_client` and deduplicate `LyricsFetcher` cache handling.
 
-[Unreleased]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.7...HEAD
+[Unreleased]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.8...HEAD
+[0.2.8]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/hansarnold/ams-lyrics/compare/v0.2.4...v0.2.5

@@ -5,8 +5,9 @@ use crate::ui::app::AppleLyricsApp;
 use crate::ui::fonts::BOLD_FAMILY;
 use crate::ui::mpris_client::{LyricsLoadState, PlaybackSnapshot};
 use crate::ui::theme::{
-    compute_edge_fade, layout_centered_wrapped, paint_breathing_dots, paint_centered_line,
-    paint_centered_status, paint_shadowed_text, paint_word_synced_line,
+    compute_edge_fade, compute_line_base_alpha, layout_centered_wrapped, paint_breathing_dots,
+    paint_centered_line, paint_centered_status, paint_galley_with_shadow, paint_shadowed_text,
+    paint_word_synced_line, TextShadowStyle,
 };
 
 const INACTIVE_FONT_BASE: f32 = 19.5;
@@ -133,6 +134,7 @@ impl AppleLyricsApp {
         dt: f32,
     ) {
         let elapsed_secs = self.started_at.elapsed().as_secs_f32();
+        let bare_mode = !self.prefs.glass_mode;
 
         if !snap.connected || snap.title.is_empty() {
             let msg = if !snap.connected {
@@ -140,7 +142,7 @@ impl AppleLyricsApp {
             } else {
                 "Play a song on iPhone Apple Music"
             };
-            paint_centered_status(painter, rect, msg, self.prefs.font_scale);
+            paint_centered_status(painter, rect, msg, self.prefs.font_scale, bare_mode);
             return;
         }
 
@@ -151,6 +153,7 @@ impl AppleLyricsApp {
                     rect,
                     &format!("{}\n{}", snap.title, snap.artist),
                     self.prefs.font_scale,
+                    bare_mode,
                 );
                 paint_breathing_dots(
                     painter,
@@ -158,6 +161,7 @@ impl AppleLyricsApp {
                     0.5,
                     elapsed_secs,
                     0.75,
+                    bare_mode,
                 );
                 return;
             }
@@ -167,6 +171,7 @@ impl AppleLyricsApp {
                     rect,
                     &format!("{}\n{}\n\nNo lyrics found", snap.title, snap.artist),
                     self.prefs.font_scale,
+                    bare_mode,
                 );
                 return;
             }
@@ -179,13 +184,20 @@ impl AppleLyricsApp {
                 rect,
                 &format!("{}\n{}\n\n♪  Instrumental  ♪", snap.title, snap.artist),
                 self.prefs.font_scale,
+                bare_mode,
             );
             return;
         }
 
         let lines = &resolved.parsed.lines;
         if lines.is_empty() {
-            paint_centered_status(painter, rect, "No lyrics available", self.prefs.font_scale);
+            paint_centered_status(
+                painter,
+                rect,
+                "No lyrics available",
+                self.prefs.font_scale,
+                bare_mode,
+            );
             return;
         }
 
@@ -279,6 +291,7 @@ impl AppleLyricsApp {
                     p,
                     elapsed_secs,
                     0.9,
+                    bare_mode,
                 );
             }
         }
@@ -301,16 +314,12 @@ impl AppleLyricsApp {
 
             let focus = self.line_focus[i];
             let is_past = active_idx.map(|a| i < a).unwrap_or(false);
-            let base_alpha = if !resolved.parsed.is_synced {
-                0.82
-            } else if focus > 0.05 {
-                let inactive_a = if is_past { 0.28 } else { 0.46 };
-                inactive_a + (1.0 - inactive_a) * focus
-            } else if is_past {
-                0.28
-            } else {
-                0.46
-            };
+            let base_alpha = compute_line_base_alpha(
+                self.prefs.glass_mode,
+                resolved.parsed.is_synced,
+                is_past,
+                focus,
+            );
 
             let final_alpha = (base_alpha * edge_fade).clamp(0.0, 1.0);
             let font_size = base_inactive_size + (base_active_size - base_inactive_size) * focus;
@@ -321,6 +330,13 @@ impl AppleLyricsApp {
             };
 
             let pos = Pos2::new(rect.left() + 2.0, y);
+            let primary_style = if bare_mode {
+                TextShadowStyle::BareHalo
+            } else if focus > 0.5 {
+                TextShadowStyle::GlassStrong
+            } else {
+                TextShadowStyle::GlassSubtle
+            };
 
             // Word-by-word karaoke highlight if enhanced LRC word timings exist on the active line.
             let primary_h = if active_idx == Some(i) && !line.words.is_empty() {
@@ -332,6 +348,7 @@ impl AppleLyricsApp {
                     effective_ms,
                     FontId::new(font_size, family),
                     edge_fade,
+                    bare_mode,
                 )
             } else {
                 paint_shadowed_text(
@@ -341,13 +358,19 @@ impl AppleLyricsApp {
                     FontId::new(font_size, family),
                     Color32::from_rgba_unmultiplied(255, 255, 255, (final_alpha * 255.0) as u8),
                     max_width,
-                    !self.prefs.glass_mode || focus > 0.5,
+                    primary_style,
                 )
             };
 
             if let Some(tr) = &line.translation {
                 let tr_pos = Pos2::new(pos.x, pos.y + primary_h + 4.0);
-                let tr_alpha = (final_alpha * 0.72).clamp(0.0, 1.0);
+                let tr_factor = if bare_mode { 0.88 } else { 0.72 };
+                let tr_alpha = (final_alpha * tr_factor).clamp(0.0, 1.0);
+                let tr_style = if bare_mode {
+                    TextShadowStyle::BareHalo
+                } else {
+                    TextShadowStyle::GlassSubtle
+                };
                 paint_shadowed_text(
                     &clipped,
                     tr_pos,
@@ -355,7 +378,7 @@ impl AppleLyricsApp {
                     FontId::new(trans_size, FontFamily::Proportional),
                     Color32::from_rgba_unmultiplied(230, 235, 245, (tr_alpha * 255.0) as u8),
                     max_width,
-                    !self.prefs.glass_mode,
+                    tr_style,
                 );
             }
 
@@ -372,6 +395,7 @@ impl AppleLyricsApp {
                         p,
                         elapsed_secs,
                         edge_fade * 0.85,
+                        bare_mode,
                     );
                 }
             }
@@ -387,6 +411,7 @@ impl AppleLyricsApp {
         pos_ms: i64,
     ) {
         let elapsed_secs = self.started_at.elapsed().as_secs_f32();
+        let bare_mode = !self.prefs.glass_mode;
 
         if !snap.connected || snap.title.is_empty() {
             let msg = if !snap.connected {
@@ -394,7 +419,7 @@ impl AppleLyricsApp {
             } else {
                 "Play a song on iPhone Apple Music"
             };
-            paint_centered_status(painter, rect, msg, self.prefs.font_scale);
+            paint_centered_status(painter, rect, msg, self.prefs.font_scale, bare_mode);
             return;
         }
 
@@ -406,6 +431,7 @@ impl AppleLyricsApp {
                     rect,
                     &format!("{} — {}", snap.title, snap.artist),
                     self.prefs.font_scale,
+                    bare_mode,
                 );
                 return;
             }
@@ -415,6 +441,7 @@ impl AppleLyricsApp {
                     rect,
                     &format!("{} — {}  (No lyrics)", snap.title, snap.artist),
                     self.prefs.font_scale,
+                    bare_mode,
                 );
                 return;
             }
@@ -426,6 +453,7 @@ impl AppleLyricsApp {
                 rect,
                 &format!("♪  {} — Instrumental  ♪", snap.title),
                 self.prefs.font_scale,
+                bare_mode,
             );
             return;
         }
@@ -456,6 +484,7 @@ impl AppleLyricsApp {
                         p,
                         elapsed_secs,
                         0.9,
+                        bare_mode,
                     );
                     let first = resolved
                         .parsed
@@ -463,13 +492,15 @@ impl AppleLyricsApp {
                         .first()
                         .map(|l| l.text.as_str())
                         .unwrap_or("");
+                    let intro_alpha = if bare_mode { 205 } else { 130 };
                     paint_centered_line(
                         painter,
                         Pos2::new(rect.center().x, rect.center().y + 18.0),
                         first,
                         FontId::new(15.5 * self.prefs.font_scale, FontFamily::Proportional),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, intro_alpha),
                         max_w,
+                        bare_mode,
                     );
                     return;
                 }
@@ -482,23 +513,19 @@ impl AppleLyricsApp {
             FontFamily::Name(BOLD_FAMILY.into()),
         );
         let secondary_font = FontId::new(15.5 * self.prefs.font_scale, FontFamily::Proportional);
-        let secondary_color = Color32::from_rgba_unmultiplied(255, 255, 255, 145);
+        let secondary_alpha: u8 = if bare_mode { 212 } else { 145 };
+        let secondary_color = Color32::from_rgba_unmultiplied(255, 255, 255, secondary_alpha);
 
         let clipped = painter.with_clip_rect(rect);
-        let primary_galley = layout_centered_wrapped(
-            &clipped,
-            &primary,
-            primary_font.clone(),
-            Color32::WHITE,
-            max_w,
-        );
+        let primary_galley =
+            layout_centered_wrapped(&clipped, &primary, primary_font, Color32::WHITE, max_w);
         let secondary_galley = if secondary.is_empty() {
             None
         } else {
             Some(layout_centered_wrapped(
                 &clipped,
                 &secondary,
-                secondary_font.clone(),
+                secondary_font,
                 secondary_color,
                 max_w,
             ))
@@ -511,30 +538,38 @@ impl AppleLyricsApp {
                 .map(|g| gap + g.size().y)
                 .unwrap_or(0.0);
         let top_y = rect.center().y - total_h * 0.5;
-
-        let p_shadow = layout_centered_wrapped(
-            &clipped,
-            &primary,
-            primary_font,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 190),
-            max_w,
-        );
         let center_x = rect.center().x;
-        clipped.galley(Pos2::new(center_x, top_y + 1.5), p_shadow, Color32::BLACK);
         let primary_h = primary_galley.size().y;
-        clipped.galley(Pos2::new(center_x, top_y), primary_galley, Color32::WHITE);
+
+        let primary_style = if bare_mode {
+            TextShadowStyle::BareHalo
+        } else {
+            TextShadowStyle::GlassStrong
+        };
+        paint_galley_with_shadow(
+            &clipped,
+            Pos2::new(center_x, top_y),
+            primary_galley,
+            Color32::WHITE,
+            1.0,
+            primary_style,
+        );
 
         if let Some(s_galley) = secondary_galley {
-            let s_shadow = layout_centered_wrapped(
-                &clipped,
-                &secondary,
-                secondary_font,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                max_w,
-            );
             let s_y = top_y + primary_h + gap;
-            clipped.galley(Pos2::new(center_x, s_y + 1.5), s_shadow, Color32::BLACK);
-            clipped.galley(Pos2::new(center_x, s_y), s_galley, secondary_color);
+            let secondary_style = if bare_mode {
+                TextShadowStyle::BareHalo
+            } else {
+                TextShadowStyle::GlassSubtle
+            };
+            paint_galley_with_shadow(
+                &clipped,
+                Pos2::new(center_x, s_y),
+                s_galley,
+                secondary_color,
+                (secondary_alpha as f32) / 255.0,
+                secondary_style,
+            );
         }
     }
 }

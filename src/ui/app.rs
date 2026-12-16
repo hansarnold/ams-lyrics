@@ -487,18 +487,19 @@ impl eframe::App for AppleLyricsApp {
                         self.hover_alpha,
                     );
                 } else if self.hover_alpha > 0.02 {
-                    // Bare floating text mode: show a subtle outline box only when hovering so user can drag/resize.
+                    // Bare floating text mode: show a temporary translucent dark scrim only when
+                    // hovering so header metadata and HUD controls stay legible on white webpages.
                     let bg = Color32::from_rgba_unmultiplied(
                         16,
                         17,
                         22,
-                        (110.0 * self.hover_alpha) as u8,
+                        (168.0 * self.hover_alpha) as u8,
                     );
                     let border = Color32::from_rgba_unmultiplied(
                         255,
                         255,
                         255,
-                        (40.0 * self.hover_alpha) as u8,
+                        (48.0 * self.hover_alpha) as u8,
                     );
                     painter.rect(
                         full_rect,
